@@ -13,6 +13,7 @@ from uuid import uuid4
 RF_CHANNELS = tuple(range(4))
 DC_CHANNELS = tuple(range(32))
 AWG_FREQUENCY_CHANNELS = tuple(range(128))
+AWG_CLOSED_OUTPUT_WARNING = r"^freqch ([0-9]+): all mapped physical outputs closed; skipped$"
 
 
 def load_local_settings():
@@ -111,6 +112,8 @@ class FactoryTest:
         with ExitStack() as stack:
             stack.enter_context(warnings.catch_warnings())
             warnings.filterwarnings("ignore", message=r"^physical channel [0-9]+ is closed; skipped$",
+                                    category=RuntimeWarning, module=r"^zwdx_apxi\.client$")
+            warnings.filterwarnings("ignore", message=AWG_CLOSED_OUTPUT_WARNING,
                                     category=RuntimeWarning, module=r"^zwdx_apxi\.client$")
             apxi = stack.enter_context(APXI(self.cfg["apxi_ip"], timeout=self.cfg["apxi_timeout_s"]))
             connected = {}
@@ -212,8 +215,18 @@ class FactoryTest:
             errors = []
             for operation, channels in operations:
                 try:
-                    # SDK 对已经关断的物理通道跳过触发禁用，物理关断本身仍须成功。
-                    checked(operation(channels), operation.__name__, allow_skipped="trigger_disable" in operation.__name__)
+                    reply = operation(channels)
+                    name = operation.__name__
+                    allow_skipped = "trigger_disable" in name
+                    if kind == "AWG" and name == "freqch_close" and reply is not None and reply.skipped_channels:
+                        # 物理输出已关闭时，SDK 跳过对应频率通道的关闭操作。
+                        closed_channels = set()
+                        for message in reply.warnings:
+                            match = re.fullmatch(AWG_CLOSED_OUTPUT_WARNING, message)
+                            if match:
+                                closed_channels.add(int(match[1]))
+                        allow_skipped = closed_channels.issuperset(reply.skipped_channels)
+                    checked(reply, name, allow_skipped=allow_skipped)
                 except Exception as error:
                     errors.append(str(error))
             if errors:
