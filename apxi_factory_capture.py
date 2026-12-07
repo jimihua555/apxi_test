@@ -359,13 +359,13 @@ class FactoryTest:
         try:
             analyzer.SetCenterFreq(freq_hz)
             analyzer.SetSpan(0)
-            analyzer.write("CALC:MARK:FUNC:HARM ON")
-            check_scpi(analyzer.query)
-        except RuntimeError as error:
-            raise MeasurementUnavailable(f"{frequency_mhz:g} MHz 无法打开谐波测量：{error}") from error
-        try:
             analyzer.SetRefLevel(cfg["reference_dbm"])
             analyzer.SetAtten(cfg["attenuation_db"])
+            check_scpi(analyzer.query)
+        except RuntimeError as error:
+            raise MeasurementUnavailable(f"{frequency_mhz:g} MHz 无法配置谐波测量：{error}") from error
+        try:
+            # FPL1026 驱动在 HarmonicDistortion 内开启谐波模式。
             harmonics = analyzer.HarmonicDistortion(cfg["harmonics"], auto_config=False)
             check_scpi(analyzer.query)
             if (not harmonics["thd"] or not np.isfinite(harmonics["thd"]).all()
