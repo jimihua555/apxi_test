@@ -183,8 +183,9 @@ class FactoryTest:
 
     @staticmethod
     def record(path, **data):
-        path.with_suffix(".json").write_text(json.dumps(data, ensure_ascii=False, indent=2,
-                                                       allow_nan=False), encoding="utf-8")
+        """在 Notebook 输出测点读数，批次目录只保存截图。"""
+        readings = json.dumps(data, ensure_ascii=False, allow_nan=False)
+        print(f"{path.stem}  {readings}")
 
     def ready(self, instructions):
         print(instructions)
