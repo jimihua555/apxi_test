@@ -473,14 +473,28 @@ class FactoryTest:
                     self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
                     capture(f"串扰_CH{driver}_到_CH{probe}")
 
-        for channel in self.cfg["rf_channels"]["DDS"]:
-            self.ready(f"{label} CH{channel} → 频谱仪。确认接线后开启并关断该通道，拍摄关断频谱。")
-            self.configure_tone_spectrum(analyzer, "DDS", channel, freq)
-            with self.output(card, "DDS"):
-                self.program_rf(card, "DDS", [channel - 1], [tone(freq, amplitude)])
-                apply(card.trigger)
-                apply(card.close, [channel - 1])
-                capture(f"CH{channel}_物理关断")
+        def capture_shutdown_round(stage):
+            for channel in self.cfg["rf_channels"]["DDS"]:
+                self.ready(f"{label} {stage}：将频谱仪接到 CH{channel}。")
+                self.configure_tone_spectrum(analyzer, "DDS", channel, freq)
+                capture(f"{stage}_CH{channel}_{freq:g}MHz")
+
+        with self.output(card, "DDS"):
+            self.program_rf(card, "DDS", RF_CHANNELS, [tone(freq, amplitude)])
+            apply(card.trigger)
+            # 只关物理输出，四个频率通道继续播放原幅度单音。
+            apply(card.close, RF_CHANNELS)
+            capture_shutdown_round("01_正常幅度_物理关断")
+
+            # SDK 需要先打开物理通道才能写入并触发零幅度序列。
+            self.program_rf(card, "DDS", RF_CHANNELS, [tone(freq, 0)])
+            apply(card.trigger)
+            apply(card.close, RF_CHANNELS)
+            capture_shutdown_round("02_零幅度_物理关断")
+
+            apply(card.open, RF_CHANNELS)
+            apply(card.trigger)
+            capture_shutdown_round("03_零幅度_物理开启")
 
     def isolation(self, kind, folder, label, card, analyzer, freq, amplitude):
         for driver, probes in self.cfg["isolation_probe_channels"][kind].items():
