@@ -123,9 +123,6 @@ class FactoryTest:
                 instrument_id = identity()
                 if not any(model.upper() in instrument_id.upper() for model in self.cfg["instrument_models"][name]):
                     raise RuntimeError(f"{name} 型号与配置不符：{instrument_id}")
-                if name == "fpl":
-                    instrument.Reset()
-                    instrument.SyncOpc()
                 connected[name] = instrument
             yield apxi, connected
 
@@ -275,6 +272,8 @@ class FactoryTest:
         analyzer.write("*CLS")
         analyzer.SetDisplayUpdate("ON")
         analyzer.ContSweep("OFF")
+        analyzer.write("TRIG:SOUR IMM")
+        analyzer.SetPowerUnit("DBM")
         analyzer.DelAllMarker()
         analyzer.SetRefLevel(reference_dbm)
         analyzer.SetAtten(attenuation_db)
