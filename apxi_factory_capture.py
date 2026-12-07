@@ -14,6 +14,12 @@ DC_CHANNELS = tuple(range(32))
 AWG_FREQUENCY_CHANNELS = tuple(range(128))
 
 
+def load_local_settings():
+    """读取模块旁的本机配置，首次使用时允许使用默认值。"""
+    path = Path(__file__).with_name("apxi_local_settings.json")
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
 class MeasurementUnavailable(RuntimeError):
     """当前测点已有频谱诊断图，但缺少有效载波或 THD 读数。"""
 
@@ -526,7 +532,8 @@ class FactoryTest:
                     apply(card.set_initialization, saved.idelay, saved.atten, save=False)
 
     def noise_screenshot(self, analyzer, path, rbw_pct, corr, carrier_hz=None):
-        # 保留 FSPN 包装器验证过的 SCPI，直接检查错误队列以免设置失败后继续截图。
+        # 相噪应用的载波是 :SENS:FREQ:CARR（FSWP-26 fw3.02 实测），:FREQ:CENT 在该应用返回 -200。
+        # 直接检查错误队列，以免设置失败后继续截图。
         cfg = self.cfg["noise"]
         inst = analyzer.inst
         analyzer.Reset()
@@ -536,7 +543,9 @@ class FactoryTest:
             inst.write(":CONF:PNO:MEAS BAS")
             inst.write(":INP:SEL ABB")
         else:
-            inst.write(f":FREQ:CENT {carrier_hz}Hz")
+            inst.write(":CONF:PNO:MEAS PNO")
+            inst.write(f":SENS:FREQ:CARR {carrier_hz}Hz")
+            inst.write(":SENS:FREQ:CARR:TRAC:STAT OFF")
             inst.write(":INP:ATT:AUTO OFF")
             inst.write(f":INP:ATT {cfg['phase_attenuation_db']:g}DB")
             inst.write(":CALC:SNO:DEC:STAT ON")
@@ -1087,6 +1096,3 @@ class FactoryTest:
                 self.record(path, matched_output_edges=len(output_edges), capture_window_s=float(stop - start),
                             phase_peak_to_peak_s=float(np.ptp(phase_s)), candidate_cycle_slips=slips,
                             reference_period_anomalies=ref_anomalies, output_period_anomalies=out_anomalies)
-
-
-
