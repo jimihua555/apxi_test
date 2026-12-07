@@ -48,7 +48,7 @@ def ldc_segment(start_v, target_v, kt, rise_us, duration_us, delay_us=0):
                 duration_time=duration_us, delay=delay_us)
 
 
-def write_png(path, data):
+def write_png(path, data, *, print_path=True):
     from io import BytesIO
     from PIL import Image
 
@@ -57,7 +57,8 @@ def write_png(path, data):
             raise ValueError(f"仪器返回了 {image.format}，预期 PNG")
         image.verify()
     path.write_bytes(data)
-    print(path)
+    if print_path:
+        print(path)
 
 
 def check_scpi(query):
@@ -66,7 +67,7 @@ def check_scpi(query):
         raise RuntimeError(f"仪器 SCPI 错误：{error}")
 
 
-def rs_screenshot(inst, path):
+def rs_screenshot(inst, path, *, print_path=True):
     """保存已经完成的那一次测量，保留当前屏幕与 Marker。"""
     filename = rf"C:\temp\apxi_{uuid4().hex}.png"
     for command in ('HCOP:DEV:COL ON', 'HCOP:DEV:LANG PNG', "HCOP:DEST 'MMEM'",
@@ -77,7 +78,7 @@ def rs_screenshot(inst, path):
             raise RuntimeError("硬拷贝未完成")
         check_scpi(inst.query)
         data = inst.query_binary_values(f'MMEM:DATA? "{filename}"', datatype="B", container=bytes)
-        write_png(path, data)
+        write_png(path, data, print_path=print_path)
     finally:
         inst.write(f'MMEM:DEL "{filename}"')
 
@@ -329,8 +330,13 @@ class FactoryTest:
         spur = [i for i in peaks if x[i] > guard_hz and abs(x[i] - x[carrier]) > guard_hz
                 and y[i] >= floor + cfg["peak_above_floor_db"]]
         ranked = sorted(spur, key=lambda i: y[i], reverse=True) if found else []
-        self.markers(analyzer, [x[i] for i in ([carrier] + ranked[:3] if found else [])])
-        rs_screenshot(analyzer.inst, path)
+        marker_bins = [carrier, *ranked[:3]] if found else []
+        self.markers(analyzer, [x[i] for i in marker_bins])
+        rs_screenshot(analyzer.inst, path, print_path=False)
+        if not found:
+            raise MeasurementUnavailable(f"未确认 {frequency_mhz:g} MHz 载波，已保存诊断谱图：{path}")
+        powers = "  ".join(f"M{number}={y[i]:.2f} dBm" for number, i in enumerate(marker_bins, 1))
+        print(f"{path.stem}  {powers}")
         result = dict(set_hz=freq_hz, measured_hz=float(x[carrier]) if found else None,
                     carrier_dbm=float(y[carrier]) if found else None,
                     external_attenuation_db=cfg["external_attenuation_db"],
@@ -346,9 +352,6 @@ class FactoryTest:
                     display_bottom_dbm=cfg.get("display_bottom_dbm", -100),
                     trace_bin_hz=float(step_hz), median_trace_dbm=floor,
                     carrier_detected=bool(found))
-        self.record(path, **result)
-        if not found:
-            raise MeasurementUnavailable(f"未确认 {frequency_mhz:g} MHz 载波，已保存诊断谱图")
         try:
             analyzer.SetCenterFreq(freq_hz)
             analyzer.SetSpan(0)
@@ -368,7 +371,7 @@ class FactoryTest:
             result.update(harmonic_count=cfg["harmonics"], thd_pct=harmonics["thd"][0],
                           thd_db=harmonics["thd"][1] if len(harmonics["thd"]) > 1 else None,
                           harmonics_instrument_values=harmonics["harmonics"])
-            self.record(path, **result)
+            return result
         finally:
             analyzer.write("CALC:MARK:FUNC:HARM OFF")
             check_scpi(analyzer.query)
