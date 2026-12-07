@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+import warnings
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import monotonic, sleep
@@ -48,7 +49,7 @@ def ldc_segment(start_v, target_v, kt, rise_us, duration_us, delay_us=0):
                 duration_time=duration_us, delay=delay_us)
 
 
-def write_png(path, data, *, print_path=True):
+def write_png(path, data, *, print_path=False):
     from io import BytesIO
     from PIL import Image
 
@@ -67,7 +68,7 @@ def check_scpi(query):
         raise RuntimeError(f"仪器 SCPI 错误：{error}")
 
 
-def rs_screenshot(inst, path, *, print_path=True):
+def rs_screenshot(inst, path, *, print_path=False):
     """保存已经完成的那一次测量，保留当前屏幕与 Marker。"""
     filename = rf"C:\temp\apxi_{uuid4().hex}.png"
     for command in ('HCOP:DEV:COL ON', 'HCOP:DEV:LANG PNG', "HCOP:DEST 'MMEM'",
@@ -108,6 +109,9 @@ class FactoryTest:
         from zwdx_apxi import APXI
 
         with ExitStack() as stack:
+            stack.enter_context(warnings.catch_warnings())
+            warnings.filterwarnings("ignore", message=r"^physical channel [0-9]+ is closed; skipped$",
+                                    category=RuntimeWarning, module=r"^zwdx_apxi\.client$")
             apxi = stack.enter_context(APXI(self.cfg["apxi_ip"], timeout=self.cfg["apxi_timeout_s"]))
             connected = {}
             for name in instruments:
@@ -120,7 +124,6 @@ class FactoryTest:
                     instrument.Reset()
                     instrument.SyncOpc()
                 connected[name] = instrument
-                print(instrument_id)
             yield apxi, connected
 
     def open_instrument(self, name):
@@ -148,8 +151,8 @@ class FactoryTest:
 
     def check_cards(self):
         with self.bench() as (apxi, _):
-            for info in apxi.query_dev_info():
-                print(info)
+            cards = (f"槽{info['slot']} {info['name']}" for info in apxi.query_dev_info())
+            print("板卡：" + "，".join(cards))
             names = list(self.cfg["cards"].values())
             names.extend(name for name in self.cfg["awg_sections"].values() if name is not None)
             missing = sorted(set(names) - set(apxi.cards))
@@ -185,7 +188,8 @@ class FactoryTest:
     @staticmethod
     def record(path, **data):
         """在 Notebook 输出测点读数，批次目录只保存截图。"""
-        readings = json.dumps(data, ensure_ascii=False, allow_nan=False)
+        readings = "  ".join(f"{name}={json.dumps(value, ensure_ascii=False, allow_nan=False)}"
+                             for name, value in data.items() if value is not None)
         print(f"{path.stem}  {readings}")
 
     def ready(self, instructions):
@@ -332,7 +336,7 @@ class FactoryTest:
         ranked = sorted(spur, key=lambda i: y[i], reverse=True) if found else []
         marker_bins = [carrier, *ranked[:3]] if found else []
         self.markers(analyzer, [x[i] for i in marker_bins])
-        rs_screenshot(analyzer.inst, path, print_path=False)
+        rs_screenshot(analyzer.inst, path)
         if not found:
             raise MeasurementUnavailable(f"未确认 {frequency_mhz:g} MHz 载波，已保存诊断谱图：{path}")
         powers = "  ".join(f"M{number}={y[i]:.2f} dBm" for number, i in enumerate(marker_bins, 1))
@@ -396,9 +400,8 @@ class FactoryTest:
             self.markers(analyzer, [x[peak]])
             rs_screenshot(analyzer.inst, path)
             baseline = context.get("baseline_dbm")
-            self.record(path, peak_hz=float(x[peak]), peak_dbm=result, **profile,
-                        external_attenuation_db=cfg["external_attenuation_db"],
-                        reduction_from_baseline_db=None if baseline is None else baseline - result, **context)
+            self.record(path, peak_hz=float(x[peak]), peak_dbm=result,
+                        reduction_from_baseline_db=None if baseline is None else baseline - result)
         return result
 
     def require_spectrum_settings(self, key):
@@ -537,10 +540,8 @@ class FactoryTest:
                         markers.append(x[outside][np.argmax(y[outside])])
                     self.markers(analyzer, markers)
                     rs_screenshot(analyzer.inst, path)
-                    self.record(path, mode=mode, channel=channel, rbw_hz=cfg["rbw_hz"],
-                                out_of_tone_band_peak_dbm=float(y[outside].max()) if np.any(outside) else None,
-                                median_floor_dbm=float(np.median(y[outside])) if np.any(outside) else None,
-                                floor_target_dbm=cfg["floor_target_dbm"])
+                    self.record(path, out_of_tone_band_peak_dbm=float(y[outside].max()) if np.any(outside) else None,
+                                median_floor_dbm=float(np.median(y[outside])) if np.any(outside) else None)
 
     def dds_attenuation(self, folder):
         self.require_spectrum_settings("power_attenuation")
@@ -728,7 +729,6 @@ class FactoryTest:
                 name = "DDS1_AWG1_DDS2" if mixed else "100MHz_100ns_200MHz_200ns"
                 path = self.path(folder, f"CH{channel}_{name}")
                 self.scope_screenshot(scope, path)
-                self.record(path, segments=params, scope_channel=source)
 
     @staticmethod
     def program_ldc(card, channels, segments):
@@ -817,8 +817,7 @@ class FactoryTest:
                 fig.savefig(path, dpi=150)
             finally:
                 plt.close(fig)
-            self.record(path, samples_v=data, vpp_v=vpp_v, nplc=cfg["nplc"], set_v=cfg["time_voltage_v"])
-            print(path)
+            self.record(path, vpp_v=vpp_v)
 
     def synchronized_outputs(self, folder, kind):
         cfg = self.cfg["ldc_sync" if kind == "LDC" else "ttl_sync"]
@@ -848,8 +847,7 @@ class FactoryTest:
                             if not len(transitions):
                                 raise RuntimeError(f"{label} 没有采到上升沿")
                             edges[label] = float(transitions[0])
-                        self.record(path, first_rising_edge_s=edges, skew_s=max(edges.values()) - min(edges.values()),
-                                    termination_ohm=termination, ttl_voltage_v=voltage, timer_slot=card.slot)
+                        self.record(path, skew_s=max(edges.values()) - min(edges.values()))
 
     @staticmethod
     def program_ttl(card, channels, voltage, width_ns, pulses):
@@ -894,8 +892,7 @@ class FactoryTest:
             fig.savefig(path, dpi=150)
         finally:
             plt.close(fig)
-        self.record(path, indication=indication, test_points=cfg["test_points"], raw_meter_reading=reading)
-        print(path)
+        self.record(path, indication=indication)
 
     def ttl_waveforms(self, folder, test):
         import numpy as np
@@ -925,21 +922,15 @@ class FactoryTest:
                                 raise RuntimeError("未采到完整 TTL 周期")
                             path = self.path(folder, f"CH{channel}_{voltage:g}V_{width_ns:g}ns")
                             self.scope_screenshot(scope, path)
-                            details = dict(set_high_v=voltage, high_v=float(np.percentile(values, 95)),
-                                           low_v=float(np.percentile(values, 5)), expected_width_ns=width_ns,
-                                           period_mean_ns=float(np.mean(periods) * 1e9), period_samples=len(periods),
-                                           pulses_in_last_capture=len(edges), programmed_pulses=cfg["pulses"])
                             if test == "level":
-                                details.update(required_min_high_v=voltage, required_max_low_v=cfg["max_low_v"])
-                            if test == "pulse" and len(edges) != cfg["pulses"]:
-                                self.record(path, **details)
-                                raise RuntimeError("截图已保存，但未看到预期的完整脉冲列。核对时基、输出及触发电平。")
-                            if test == "jitter":
-                                rms_ps = float(np.std(periods, ddof=1) * 1e12)
-                                details.update(period_jitter_rms_ps=rms_ps,
-                                               target_ps=cfg["target_ps"], scope_sample_interval_ps=float((time_s[1] - time_s[0]) * 1e12),
-                                               method="各次采集完整周期的样本标准差，含示波器时基与测量误差")
-                            self.record(path, **details)
+                                self.record(path, high_v=float(np.percentile(values, 95)), low_v=float(np.percentile(values, 5)))
+                            elif test == "pulse":
+                                self.record(path, pulses=len(edges), period_mean_ns=float(np.mean(periods) * 1e9))
+                                if len(edges) != cfg["pulses"]:
+                                    raise RuntimeError(f"截图已保存，期望 {cfg['pulses']} 个脉冲，实际 {len(edges)} 个。核对时基、输出及触发电平。")
+                            elif test == "jitter":
+                                self.record(path, period_jitter_rms_ps=float(np.std(periods, ddof=1) * 1e12),
+                                            target_ps=cfg["target_ps"], scope_sample_interval_ps=float((time_s[1] - time_s[0]) * 1e12))
 
     def adc_range(self, folder):
         import numpy as np
@@ -972,9 +963,9 @@ class FactoryTest:
                     fig.savefig(path, dpi=150)
                 finally:
                     plt.close(fig)
-                self.record(path, range_v=range_v, input_set_v=input_v, adc_to_ldc=mapping,
-                            measured_v=dict(zip(channels, readings)))
-                print(path)
+                error_mv = (np.asarray(readings) - input_v) * 1e3
+                worst = int(np.argmax(abs(error_mv)))
+                self.record(path, channel=channels[worst], max_abs_error_mv=float(abs(error_mv[worst])))
 
     @staticmethod
     def wait_value(read, predicate, timeout_s, description):
@@ -1062,9 +1053,7 @@ class FactoryTest:
             image = image.reshape(cfg["height"], cfg["width"])
             path = self.path(folder, f"{camera.name}_实际采集_{cfg['width']}x{cfg['height']}")
             Image.fromarray(image).save(path)
-            self.record(path, acquired_frame=frame, roi=[cfg["width"], cfg["height"]],
-                        minimum=int(image.min()), maximum=int(image.max()), bit_depth=16)
-            print(path)
+            self.record(path, acquired_frame=frame, minimum=int(image.min()), maximum=int(image.max()))
 
     def timer_clock(self, folder):
         import numpy as np
