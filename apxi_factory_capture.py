@@ -151,8 +151,8 @@ class FactoryTest:
 
     def check_cards(self):
         with self.bench() as (apxi, _):
-            cards = (f"槽{info['slot']} {info['name']}" for info in apxi.query_dev_info())
-            print("板卡：" + "，".join(cards))
+            for info in apxi.query_dev_info():
+                print(info)
             names = list(self.cfg["cards"].values())
             names.extend(name for name in self.cfg["awg_sections"].values() if name is not None)
             missing = sorted(set(names) - set(apxi.cards))
