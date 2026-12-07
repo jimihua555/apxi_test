@@ -297,18 +297,24 @@ class FactoryTest:
             analyzer.write(f"CALC:MARK{index}:X {frequency_hz:g} HZ")
         check_scpi(analyzer.query)
 
-    def single_tone_screenshot(self, analyzer, kind, channel, frequency_mhz, path):
-        import numpy as np
-
+    def configure_tone_spectrum(self, analyzer, kind, channel, frequency_mhz):
         cfg = self.cfg["spectrum"]
-        freq_hz = frequency_mhz * 1e6
-        profile_name = cfg["tone_profiles"][kind][frequency_mhz][channel - 1]
+        profiles = cfg["tone_profiles"][kind].get(frequency_mhz)
+        profile_name = profiles[channel - 1] if profiles and 1 <= channel <= len(profiles) else None
         if profile_name is None:
             raise MeasurementUnavailable(f"Word 未给出 {kind} CH{channel} {frequency_mhz:g} MHz 的有效频谱设置，请在固定参数中填写")
         profile = cfg["profiles"][profile_name]
         start_hz, stop_hz = profile["start_hz"], profile["start_hz"] + profile["span_hz"]
         self.configure_spectrum(analyzer, start_hz, stop_hz, profile["rbw_hz"], vbw_hz=profile["vbw_hz"],
                                 sweep_s=profile["sweep_s"], verify=True)
+        return profile_name, profile
+
+    def single_tone_screenshot(self, analyzer, kind, channel, frequency_mhz, path):
+        import numpy as np
+
+        cfg = self.cfg["spectrum"]
+        freq_hz = frequency_mhz * 1e6
+        profile_name, profile = self.configure_tone_spectrum(analyzer, kind, channel, frequency_mhz)
         x, y = self.spectrum_trace(analyzer)
         step_hz = x[1] - x[0]
         guard_hz = max(2 * step_hz, 3 * profile["rbw_hz"])
@@ -398,7 +404,7 @@ class FactoryTest:
             raise ValueError(f"Word 未给出全部扫频参数，请先在固定参数中填写 spectrum.{key}")
 
     def rf_items(self, kind, item, folder):
-        if item == "isolation":
+        if item == "isolation" and kind == "AWG":
             self.require_spectrum_settings("isolation")
         with self.bench("phase" if item == "phase" else "fpl") as (apxi, instruments):
             for label, card in self.rf_cards(apxi, kind):
@@ -408,6 +414,9 @@ class FactoryTest:
         amplitude = self.cfg["rf_amplitude"]
         frequency_mhz = self.cfg["rf_reference_mhz"]
         channels = self.cfg["rf_channels"][kind]
+        if item == "isolation" and kind == "DDS":
+            self.dds_isolation(folder, label, card, instruments["fpl"], frequency_mhz, amplitude)
+            return
         if item == "isolation":
             self.isolation(kind, folder, label, card, instruments["fpl"], frequency_mhz, amplitude)
             return
@@ -439,6 +448,32 @@ class FactoryTest:
                             unavailable.append(f"{label} CH{channel} {error}")
         if unavailable:
             raise MeasurementUnavailable("以下测点需要复测：\n" + "\n".join(unavailable))
+
+    def dds_isolation(self, folder, label, card, analyzer, freq, amplitude):
+        def capture(name):
+            analyzer.RunOnceSweep()
+            self.markers(analyzer, [freq * 1e6])
+            rs_screenshot(analyzer.inst, self.path(folder, name))
+
+        for driver, probes in self.cfg["isolation_probe_channels"]["DDS"].items():
+            self.ready(f"{label} CH{driver} → 频谱仪。确认接线后拍摄激励基线。")
+            self.configure_tone_spectrum(analyzer, "DDS", driver, freq)
+            with self.output(card, "DDS"):
+                self.program_rf(card, "DDS", [driver - 1], [tone(freq, amplitude)])
+                apply(card.trigger)
+                capture(f"串扰_CH{driver}_基线")
+                for probe in probes:
+                    self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
+                    capture(f"串扰_CH{driver}_到_CH{probe}")
+
+        for channel in self.cfg["rf_channels"]["DDS"]:
+            self.ready(f"{label} CH{channel} → 频谱仪。确认接线后开启并关断该通道，拍摄关断频谱。")
+            self.configure_tone_spectrum(analyzer, "DDS", channel, freq)
+            with self.output(card, "DDS"):
+                self.program_rf(card, "DDS", [channel - 1], [tone(freq, amplitude)])
+                apply(card.trigger)
+                apply(card.close, [channel - 1])
+                capture(f"CH{channel}_物理关断")
 
     def isolation(self, kind, folder, label, card, analyzer, freq, amplitude):
         for driver, probes in self.cfg["isolation_probe_channels"][kind].items():
