@@ -1,0 +1,1092 @@
+"""APXI 出厂测试的仪器控制和截图，由 Notebook 传入接线和固定参数。"""
+
+import json
+import re
+import sys
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from time import monotonic, sleep
+from uuid import uuid4
+
+
+RF_CHANNELS = tuple(range(4))
+DC_CHANNELS = tuple(range(32))
+AWG_FREQUENCY_CHANNELS = tuple(range(128))
+
+
+class MeasurementUnavailable(RuntimeError):
+    """当前测点已有频谱诊断图，但缺少有效载波或 THD 读数。"""
+
+
+def checked(reply, action, allow_skipped=False):
+    if (reply is None or reply.parameter_error or reply.HasField("failed_channel")
+            or (reply.skipped_channels and not allow_skipped)):
+        raise RuntimeError(f"{action} 未完整执行：{reply}")
+    return reply
+
+
+def apply(operation, *args, **kwargs):
+    return checked(operation(*args, **kwargs), operation.__name__)
+
+
+def tone(frequency_mhz, amplitude, duration_us=0, phase_deg=0):
+    ramp_time_us = 0 if duration_us else 10
+    return dict(start_freq=frequency_mhz, end_freq=frequency_mhz, start_amp=amplitude,
+                end_amp=amplitude, duration_time=duration_us, phase=phase_deg,
+                freq_ramp_time=ramp_time_us, freq_ramp_cnt=1024,
+                amp_ramp_time=ramp_time_us, amp_ramp_cnt=128)
+
+
+def ldc_segment(start_v, target_v, kt, rise_us, duration_us, delay_us=0):
+    return dict(start_vol=start_v, target_vol=target_v, kt_value=kt, rise_time=rise_us,
+                duration_time=duration_us, delay=delay_us)
+
+
+def write_png(path, data):
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(BytesIO(data)) as image:
+        if image.format != "PNG":
+            raise ValueError(f"仪器返回了 {image.format}，预期 PNG")
+        image.verify()
+    path.write_bytes(data)
+    print(path)
+
+
+def check_scpi(query):
+    error = query("SYST:ERR?").strip()
+    if not re.match(r"^[+\-]?0\s*,", error):
+        raise RuntimeError(f"仪器 SCPI 错误：{error}")
+
+
+def rs_screenshot(inst, path):
+    """保存已经完成的那一次测量，保留当前屏幕与 Marker。"""
+    filename = rf"C:\temp\apxi_{uuid4().hex}.png"
+    for command in ('HCOP:DEV:COL ON', 'HCOP:DEV:LANG PNG', "HCOP:DEST 'MMEM'",
+                    f'MMEM:NAME "{filename}"', 'HCOP:IMM'):
+        inst.write(command)
+    try:
+        if inst.query("*OPC?").strip() != "1":
+            raise RuntimeError("硬拷贝未完成")
+        check_scpi(inst.query)
+        data = inst.query_binary_values(f'MMEM:DATA? "{filename}"', datatype="B", container=bytes)
+        write_png(path, data)
+    finally:
+        inst.write(f'MMEM:DEL "{filename}"')
+
+
+def rising_edges(time_s, voltage_v, threshold_v):
+    import numpy as np
+
+    indices = np.flatnonzero((voltage_v[:-1] < threshold_v) & (voltage_v[1:] >= threshold_v))
+    fraction = (threshold_v - voltage_v[indices]) / (voltage_v[indices + 1] - voltage_v[indices])
+    return time_s[indices] + fraction * (time_s[indices + 1] - time_s[indices])
+
+
+class FactoryTest:
+    def __init__(self, settings):
+        self.cfg = settings
+        project = Path(settings["sdk_folder"]).resolve()
+        if not (project / "zwdx_apxi" / "device.py").is_file():
+            raise ValueError(f"找不到 APXI SDK：{project}")
+        for folder in (project, project / "src" / "instruments", Path(settings["dmm_driver_folder"])):
+            path = str(folder.resolve())
+            if path not in sys.path:
+                sys.path.insert(0, path)
+        self.root = Path(settings["screenshot_folder"]).expanduser().resolve()
+
+    @contextmanager
+    def bench(self, *instruments):
+        from zwdx_apxi import APXI
+
+        with ExitStack() as stack:
+            apxi = stack.enter_context(APXI(self.cfg["apxi_ip"], timeout=self.cfg["apxi_timeout_s"]))
+            connected = {}
+            for name in instruments:
+                instrument, identity = self.open_instrument(name)
+                stack.callback(instrument.close)
+                instrument_id = identity()
+                if not any(model.upper() in instrument_id.upper() for model in self.cfg["instrument_models"][name]):
+                    raise RuntimeError(f"{name} 型号与配置不符：{instrument_id}")
+                if name == "fpl":
+                    instrument.Reset()
+                    instrument.SyncOpc()
+                connected[name] = instrument
+                print(instrument_id)
+            yield apxi, connected
+
+    def open_instrument(self, name):
+        address = self.cfg["visa_addresses"][name]
+        if name == "fpl":
+            from fpl1026_wrapper import FPL1026
+
+            instrument = FPL1026(address)
+            instrument.inst.timeout = self.cfg["fpl_timeout_ms"]
+            return instrument, instrument.GetID
+        if name == "phase":
+            from fspn_wrapper import FSPNDriver
+
+            instrument = FSPNDriver(address, timeout=self.cfg["phase_timeout_ms"])
+            return instrument, lambda: instrument.inst.query("*IDN?").strip()
+        if name == "scope":
+            from mdo34_wrapper import MDO34
+
+            instrument = MDO34(address)
+            return instrument, instrument.idn
+        from Keysight3458A import Init
+
+        instrument = Init(address)
+        return instrument, lambda: instrument.query("ID?").strip()
+
+    def check_cards(self):
+        with self.bench() as (apxi, _):
+            for info in apxi.query_dev_info():
+                print(info)
+            names = list(self.cfg["cards"].values())
+            names.extend(name for name in self.cfg["awg_sections"].values() if name is not None)
+            missing = sorted(set(names) - set(apxi.cards))
+            if missing:
+                print(f"固定参数中待核对的板卡名称：{', '.join(missing)}")
+        print(f"截图目录：{self.root}")
+
+    def card(self, apxi, key):
+        name = self.cfg["cards"][key]
+        if name not in apxi.cards:
+            raise ValueError(f"找不到 {key} 板卡 {name}，请核对固定参数与板卡清单")
+        return apxi.cards[name]
+
+    def rf_cards(self, apxi, kind):
+        if kind == "DDS":
+            yield self.cfg["dds_label"], self.card(apxi, "dds")
+            return
+        names = [name for name in self.cfg["awg_sections"].values() if name is not None]
+        if len(names) != len(set(names)) or not names:
+            raise ValueError("请为报告中的 AWG 分别配置板卡名称")
+        missing = set(names) - set(apxi.cards)
+        for label, name in self.cfg["awg_sections"].items():
+            if name in apxi.cards:
+                yield label, apxi.cards[name]
+        if missing:
+            raise ValueError(f"尚未测试的 AWG 板卡：{', '.join(sorted(missing))}。请核对固定参数中的 AWG 对应表")
+
+    def path(self, folder, name):
+        directory = self.root / folder
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / (name + ".png")
+
+    @staticmethod
+    def record(path, **data):
+        path.with_suffix(".json").write_text(json.dumps(data, ensure_ascii=False, indent=2,
+                                                       allow_nan=False), encoding="utf-8")
+
+    def ready(self, instructions):
+        print(instructions)
+        if input("接线和设置已就绪后按 Enter，输入 q 取消本单元：").strip():
+            raise KeyboardInterrupt("已取消本单元")
+
+    @contextmanager
+    def output(self, card, kind):
+        # 清理覆盖所选板卡的全部通道，避免残留输出或触发干扰新科目。
+        if kind in ("DDS", "AWG"):
+            frequencies = RF_CHANNELS if kind == "DDS" else AWG_FREQUENCY_CHANNELS
+            operations = [(card.freqch_trigger_disable, frequencies), (card.freqch_close, frequencies),
+                          (card.close, RF_CHANNELS)]
+        elif kind == "LDC":
+            operations = [(card.trigger_disable, DC_CHANNELS), (card.close, DC_CHANNELS)]
+        else:
+            operations = [(card.trigger_disable, DC_CHANNELS), (card.clear, DC_CHANNELS)]
+        def reset_outputs():
+            errors = []
+            for operation, channels in operations:
+                try:
+                    # SDK 对已经关断的物理通道跳过触发禁用，物理关断本身仍须成功。
+                    checked(operation(channels), operation.__name__, allow_skipped="trigger_disable" in operation.__name__)
+                except Exception as error:
+                    errors.append(str(error))
+            if errors:
+                raise RuntimeError("板卡输出清理失败，请检查面板状态：" + "; ".join(errors))
+
+        reset_outputs()
+        try:
+            yield
+        finally:
+            reset_outputs()
+
+    def program_rf(self, card, kind, channels, params, mode=128, nco_mhz=None):
+        apply(card.open, channels)
+        if kind == "DDS":
+            apply(card.freqch_trigger_disable, channels)
+            apply(card.freqch_open, channels)
+            apply(card.config_sequence, channels, params_table=params, play_table=list(range(len(params))))
+            apply(card.freqch_trigger_enable, channels)
+            return
+        if nco_mhz is None:
+            freq_mhz = params[0]["start_freq"]
+            nco_mhz = freq_mhz if freq_mhz < self.cfg["awg_if_mhz"] else freq_mhz - self.cfg["awg_if_mhz"]
+        apply(card.mode, mode)
+        apply(card.set_nco_freq, channels, nco_mhz)
+        checked(card.freqch_trigger_disable(AWG_FREQUENCY_CHANNELS), "关闭上一序列的 AWG 触发", allow_skipped=True)
+        frequency_channels = range(len(params))
+        apply(card.freqch_open, frequency_channels)
+        apply(card.freqch_trigger_delay, ch=frequency_channels, delay=self.cfg["awg_trigger_delay_us"])
+        apply(card.config_sequence, params_table={i: [p] for i, p in enumerate(params)},
+              play_table={i: [0] for i in frequency_channels})
+        apply(card.freqch_trigger_enable, frequency_channels)
+
+    def configure_spectrum(self, analyzer, start_hz, stop_hz, rbw_hz, *, vbw_hz=None, sweep_s=None,
+                           reference_dbm=None, attenuation_db=None, points=None, verify=False):
+        from math import isclose
+
+        settings = self.cfg["spectrum"]
+        vbw_hz = rbw_hz if vbw_hz is None else vbw_hz
+        reference_dbm = settings["reference_dbm"] if reference_dbm is None else reference_dbm
+        attenuation_db = settings["attenuation_db"] if attenuation_db is None else attenuation_db
+        points = settings["points"] if points is None else points
+        display_bottom_dbm = settings.get("display_bottom_dbm", -100)
+        display_range_db = reference_dbm - display_bottom_dbm
+        if not 1 <= display_range_db <= 200:
+            raise ValueError("频谱纵轴下限须比参考电平低 1 至 200 dB，请核对固定参数 display_bottom_dbm")
+        analyzer.write("*CLS")
+        analyzer.SetDisplayUpdate("ON")
+        analyzer.ContSweep("OFF")
+        analyzer.DelAllMarker()
+        analyzer.SetRefLevel(reference_dbm)
+        analyzer.SetAtten(attenuation_db)
+        analyzer.SetStartAndStopFreq(start_hz, stop_hz)
+        analyzer.SetPoints(points)
+        analyzer.SetRBWAndVBW(rbw_hz, vbw_hz)
+        analyzer.write("SWE:TIME:AUTO ON" if sweep_s is None else f"SWE:TIME {sweep_s:.9g} S")
+        analyzer.write(f"DISP:WIND:TRAC:Y {display_range_db:g} DB")
+        analyzer.write("DISP:TRAC1:MODE WRIT")
+        check_scpi(analyzer.query)
+        if verify:
+            expected = {"FREQ:STAR?": start_hz, "FREQ:STOP?": stop_hz, "BAND?": rbw_hz,
+                        "BAND:VID?": vbw_hz, "INP:ATT?": attenuation_db, "SWE:POIN?": points,
+                        "DISP:WIND:TRAC:Y:RLEV?": reference_dbm, "DISP:WIND:TRAC:Y?": display_range_db}
+            if sweep_s is not None:
+                expected["SWE:TIME?"] = sweep_s
+            for command, value in expected.items():
+                reading = float(analyzer.query(command))
+                if not isclose(reading, value, rel_tol=1e-6, abs_tol=0.00051 if command == "SWE:TIME?" else 0.01):
+                    raise RuntimeError(f"频谱仪读回与设置不符：{command} 期望 {value:g}，读回 {reading:g}")
+            check_scpi(analyzer.query)
+
+    def spectrum_trace(self, analyzer):
+        import numpy as np
+
+        analyzer.RunOnceSweep()
+        y = np.asarray(analyzer.ReadTrace(), dtype=float)
+        check_scpi(analyzer.query)
+        start_hz = float(analyzer.query("FREQ:STAR?"))
+        stop_hz = float(analyzer.query("FREQ:STOP?"))
+        if not (len(y) >= 3 and np.isfinite(y).all() and start_hz < stop_hz):
+            raise RuntimeError("频谱数据为空或无效")
+        return np.linspace(start_hz, stop_hz, len(y)), y
+
+    @staticmethod
+    def markers(analyzer, frequencies_hz):
+        for index, frequency_hz in enumerate(frequencies_hz, start=1):
+            analyzer.write(f"CALC:MARK{index}:STAT ON")
+            analyzer.write(f"CALC:MARK{index}:X {frequency_hz:g} HZ")
+        check_scpi(analyzer.query)
+
+    def single_tone_screenshot(self, analyzer, kind, channel, frequency_mhz, path):
+        import numpy as np
+
+        cfg = self.cfg["spectrum"]
+        freq_hz = frequency_mhz * 1e6
+        profile_name = cfg["tone_profiles"][kind][frequency_mhz][channel - 1]
+        if profile_name is None:
+            raise MeasurementUnavailable(f"Word 未给出 {kind} CH{channel} {frequency_mhz:g} MHz 的有效频谱设置，请在固定参数中填写")
+        profile = cfg["profiles"][profile_name]
+        start_hz, stop_hz = profile["start_hz"], profile["start_hz"] + profile["span_hz"]
+        self.configure_spectrum(analyzer, start_hz, stop_hz, profile["rbw_hz"], vbw_hz=profile["vbw_hz"],
+                                sweep_s=profile["sweep_s"], verify=True)
+        x, y = self.spectrum_trace(analyzer)
+        step_hz = x[1] - x[0]
+        guard_hz = max(2 * step_hz, 3 * profile["rbw_hz"])
+        candidates = np.flatnonzero(abs(x - freq_hz) <= step_hz * 1.01)
+        if not len(candidates):
+            raise RuntimeError("所选载波不在扫描范围内")
+        carrier = candidates[np.argmax(y[candidates])]
+        floor = float(np.median(y))
+        found = y[carrier] >= floor + cfg["peak_above_floor_db"]
+        peaks = np.flatnonzero((y[1:-1] > y[:-2]) & (y[1:-1] >= y[2:])) + 1
+        spur = [i for i in peaks if x[i] > guard_hz and abs(x[i] - x[carrier]) > guard_hz
+                and y[i] >= floor + cfg["peak_above_floor_db"]]
+        ranked = sorted(spur, key=lambda i: y[i], reverse=True) if found else []
+        self.markers(analyzer, [x[i] for i in ([carrier] + ranked[:3] if found else [])])
+        rs_screenshot(analyzer.inst, path)
+        result = dict(set_hz=freq_hz, measured_hz=float(x[carrier]) if found else None,
+                    carrier_dbm=float(y[carrier]) if found else None,
+                    external_attenuation_db=cfg["external_attenuation_db"],
+                    carrier_dbm_with_external_attenuation_correction=(
+                        float(y[carrier] + cfg["external_attenuation_db"]) if found else None),
+                    sfdr_db=float(y[carrier] - y[ranked[0]]) if ranked else None,
+                    strongest_spur_dbm=float(y[ranked[0]]) if ranked else None,
+                    band_hz=[float(x[0]), float(x[-1])], report_profile=profile_name,
+                    rbw_hz=profile["rbw_hz"], vbw_hz=profile["vbw_hz"],
+                    word_sweep_s=profile.get("word_sweep_s", profile["sweep_s"]),
+                    sweep_s=float(analyzer.query("SWE:TIME?")), sweep_auto=profile["sweep_s"] is None,
+                    attenuation_db=cfg["attenuation_db"], reference_dbm=cfg["reference_dbm"],
+                    display_bottom_dbm=cfg.get("display_bottom_dbm", -100),
+                    trace_bin_hz=float(step_hz), median_trace_dbm=floor,
+                    carrier_detected=bool(found))
+        self.record(path, **result)
+        if not found:
+            raise MeasurementUnavailable(f"未确认 {frequency_mhz:g} MHz 载波，已保存诊断谱图")
+        try:
+            analyzer.SetCenterFreq(freq_hz)
+            analyzer.SetSpan(0)
+            analyzer.write("CALC:MARK:FUNC:HARM ON")
+            check_scpi(analyzer.query)
+        except RuntimeError as error:
+            raise MeasurementUnavailable(f"{frequency_mhz:g} MHz 无法打开谐波测量：{error}") from error
+        try:
+            analyzer.SetRefLevel(cfg["reference_dbm"])
+            analyzer.SetAtten(cfg["attenuation_db"])
+            harmonics = analyzer.HarmonicDistortion(cfg["harmonics"], auto_config=False)
+            check_scpi(analyzer.query)
+            if (not harmonics["thd"] or not np.isfinite(harmonics["thd"]).all()
+                    or max(map(abs, harmonics["thd"])) >= 1e20
+                    or len(harmonics["harmonics"]) < 2 or not np.isfinite(harmonics["harmonics"]).all()):
+                raise MeasurementUnavailable(f"{frequency_mhz:g} MHz 没有有效 THD 读数")
+            result.update(harmonic_count=cfg["harmonics"], thd_pct=harmonics["thd"][0],
+                          thd_db=harmonics["thd"][1] if len(harmonics["thd"]) > 1 else None,
+                          harmonics_instrument_values=harmonics["harmonics"])
+            self.record(path, **result)
+        finally:
+            analyzer.write("CALC:MARK:FUNC:HARM OFF")
+            check_scpi(analyzer.query)
+
+    def narrow_spectrum(self, analyzer, frequency_mhz, path, settings_key, **context):
+        import numpy as np
+
+        cfg = self.cfg["spectrum"]
+        profile = cfg[settings_key]
+        freq_hz = frequency_mhz * 1e6
+        half_hz = profile["span_hz"] / 2
+        self.configure_spectrum(analyzer, freq_hz - half_hz, freq_hz + half_hz, profile["rbw_hz"],
+                                vbw_hz=profile["vbw_hz"], sweep_s=profile["sweep_s"],
+                                reference_dbm=profile["reference_dbm"], attenuation_db=profile["attenuation_db"], verify=True)
+        x, y = self.spectrum_trace(analyzer)
+        candidates = np.flatnonzero(abs(x - freq_hz) <= cfg["narrow_search_hz"])
+        if not len(candidates):
+            raise RuntimeError("频谱未覆盖目标频率")
+        peak = candidates[np.argmax(y[candidates])]
+        result = float(y[peak])
+        if path is not None:
+            self.markers(analyzer, [x[peak]])
+            rs_screenshot(analyzer.inst, path)
+            baseline = context.get("baseline_dbm")
+            self.record(path, peak_hz=float(x[peak]), peak_dbm=result, **profile,
+                        external_attenuation_db=cfg["external_attenuation_db"],
+                        reduction_from_baseline_db=None if baseline is None else baseline - result, **context)
+        return result
+
+    def require_spectrum_settings(self, key):
+        required = ("span_hz", "rbw_hz", "vbw_hz", "reference_dbm", "attenuation_db")
+        profile = self.cfg["spectrum"][key]
+        if any(profile[name] is None for name in required):
+            raise ValueError(f"Word 未给出全部扫频参数，请先在固定参数中填写 spectrum.{key}")
+
+    def rf_items(self, kind, item, folder):
+        if item == "isolation":
+            self.require_spectrum_settings("isolation")
+        with self.bench("phase" if item == "phase" else "fpl") as (apxi, instruments):
+            for label, card in self.rf_cards(apxi, kind):
+                self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments)
+
+    def _rf_card_items(self, kind, item, folder, label, card, instruments):
+        amplitude = self.cfg["rf_amplitude"]
+        frequency_mhz = self.cfg["rf_reference_mhz"]
+        channels = self.cfg["rf_channels"][kind]
+        if item == "isolation":
+            self.isolation(kind, folder, label, card, instruments["fpl"], frequency_mhz, amplitude)
+            return
+        if item == "imd":
+            self.multitone(folder, label, card, instruments["fpl"], channels)
+            return
+        unavailable = []
+        for channel in channels:
+            receiver = "相噪仪 RF 输入" if item == "phase" else "频谱仪输入"
+            self.ready(f"{label} CH{channel} → {receiver}，核对终端和衰减。")
+            with self.output(card, kind):
+                if item == "phase":
+                    self.program_rf(card, kind, [channel - 1], [tone(frequency_mhz, amplitude)])
+                    apply(card.trigger)
+                    for ratio, corr in self.cfg["noise_modes"]:
+                        self.noise_screenshot(instruments["phase"], self.path(folder, f"CH{channel}_RBW{ratio:g}pct_CORR{corr}"),
+                                              ratio, corr, carrier_hz=frequency_mhz * 1e6)
+                else:
+                    for freq in self.cfg["rf_frequencies_mhz"]:
+                        if self.cfg["spectrum"]["tone_profiles"][kind][freq][channel - 1] is None:
+                            unavailable.append(f"{label} CH{channel} {freq:g} MHz 缺少可用的 Word 参考设置，请填写固定参数")
+                            continue
+                        self.program_rf(card, kind, [channel - 1], [tone(freq, amplitude)])
+                        apply(card.trigger)
+                        try:
+                            self.single_tone_screenshot(instruments["fpl"], kind, channel, freq,
+                                                        self.path(folder, f"{freq:g}MHz_CH{channel}"))
+                        except MeasurementUnavailable as error:
+                            unavailable.append(f"{label} CH{channel} {error}")
+        if unavailable:
+            raise MeasurementUnavailable("以下测点需要复测：\n" + "\n".join(unavailable))
+
+    def isolation(self, kind, folder, label, card, analyzer, freq, amplitude):
+        for driver, probes in self.cfg["isolation_probe_channels"][kind].items():
+            with self.output(card, kind):
+                self.ready(f"{label} CH{driver} → 频谱仪。先测驱动通道基线，只有该通道开启。")
+                self.program_rf(card, kind, [driver - 1], [tone(freq, amplitude)])
+                apply(card.trigger)
+                baseline = self.narrow_spectrum(analyzer, freq, self.path(folder, f"串扰_CH{driver}_基线"), "isolation")
+                for probe in probes:
+                    self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
+                    path = self.path(folder, f"串扰_CH{driver}_到_CH{probe}")
+                    self.narrow_spectrum(analyzer, freq, path, "isolation", baseline_dbm=baseline)
+        for channel in self.cfg["rf_channels"][kind]:
+            self.ready(f"{label} CH{channel} → 频谱仪。读取开启状态的基准功率，然后截图记录物理关断。")
+            with self.output(card, kind):
+                self.program_rf(card, kind, [channel - 1], [tone(freq, amplitude)])
+                apply(card.trigger)
+                baseline = self.narrow_spectrum(analyzer, freq, None, "isolation")
+                apply(card.close, [channel - 1])
+                self.narrow_spectrum(analyzer, freq, self.path(folder, f"CH{channel}_物理关断"), "isolation", baseline_dbm=baseline)
+                if kind == "AWG" and channel in self.cfg["awg_zero_amplitude_off_channels"]:
+                    # AWG SDK 只接受映射到已开启物理通道的参数，先下发零幅度再关断。
+                    self.program_rf(card, kind, [channel - 1], [tone(freq, 0)])
+                    apply(card.trigger)
+                    apply(card.close, [channel - 1])
+                    self.narrow_spectrum(analyzer, freq, self.path(folder, f"CH{channel}_物理关断_零幅度"), "isolation", baseline_dbm=baseline)
+
+    def multitone(self, folder, label, card, analyzer, channels):
+        import numpy as np
+
+        cfg = self.cfg["multitone"]
+        if cfg["scan_start_hz"] is None or cfg["scan_stop_hz"] is None or cfg["vbw_hz"] is None:
+            raise ValueError("Word 多音项只给出 RBW 5 Hz，请在固定参数中填写扫频起止和 VBW")
+        frequencies = np.linspace(cfg["first_mhz"], cfg["last_mhz"], 128)
+        phases = np.random.default_rng(cfg["phase_seed"]).uniform(0, 180, len(frequencies))
+        params = [tone(float(f), cfg["total_amplitude"] / len(frequencies), phase_deg=float(p))
+                  for f, p in zip(frequencies, phases)]
+        for mode in cfg["modes"]:
+            capture_channels = [ch for ch in cfg["channels_by_mode"][mode] if ch in channels]
+            if not capture_channels:
+                continue
+            self.ready(f"{label} {mode} 音模式，连接第一个待测输出 CH{capture_channels[0]} 到频谱仪。")
+            with self.output(card, "AWG"):
+                # 三种模式都下载 128 个频率通道，由板卡模式分配到各个物理输出。
+                self.program_rf(card, "AWG", RF_CHANNELS, params, mode=mode, nco_mhz=cfg["nco_mhz"])
+                apply(card.trigger)
+                for index, channel in enumerate(capture_channels):
+                    if index:
+                        self.ready(f"保持 {mode} 音输出，频谱仪移接到 {label} CH{channel}。")
+                    path = self.path(folder, f"{mode}音_CH{channel}")
+                    self.configure_spectrum(analyzer, cfg["scan_start_hz"], cfg["scan_stop_hz"], cfg["rbw_hz"],
+                                            vbw_hz=cfg["vbw_hz"], verify=True)
+                    x, y = self.spectrum_trace(analyzer)
+                    outside = (x < (frequencies[0] * 1e6 - cfg["guard_hz"])) | (x > (frequencies[-1] * 1e6 + cfg["guard_hz"]))
+                    markers = [x[np.argmax(y)]]
+                    if np.any(outside):
+                        markers.append(x[outside][np.argmax(y[outside])])
+                    self.markers(analyzer, markers)
+                    rs_screenshot(analyzer.inst, path)
+                    self.record(path, mode=mode, channel=channel, rbw_hz=cfg["rbw_hz"],
+                                out_of_tone_band_peak_dbm=float(y[outside].max()) if np.any(outside) else None,
+                                median_floor_dbm=float(np.median(y[outside])) if np.any(outside) else None,
+                                floor_target_dbm=cfg["floor_target_dbm"])
+
+    def dds_attenuation(self, folder):
+        self.require_spectrum_settings("power_attenuation")
+        with self.bench("fpl") as (apxi, instruments):
+            card = self.card(apxi, "dds")
+            analyzer = instruments["fpl"]
+            channel = self.cfg["dds_atten_channel"]
+            freq = self.cfg["rf_reference_mhz"]
+            self.ready(f"DDS CH{channel} → 频谱仪。")
+            saved = card.get_initialization()
+            if saved is None or len(saved.idelay) != 4 or len(saved.atten) != 4:
+                raise RuntimeError("无法读取 DDS 原衰减和延时")
+            with self.output(card, "DDS"):
+                self.program_rf(card, "DDS", [channel - 1], [tone(freq, self.cfg["rf_amplitude"])])
+                apply(card.trigger)
+                baseline = None
+                try:
+                    for attenuation in self.cfg["dds_attenuation_db"]:
+                        values = list(saved.atten)
+                        values[channel - 1] = attenuation
+                        apply(card.set_initialization, saved.idelay, values, save=False)
+                        path = self.path(folder, f"CH{channel}_{attenuation:g}dB")
+                        power = self.narrow_spectrum(analyzer, freq, path, "power_attenuation",
+                                                     output_attenuation_db=attenuation, baseline_dbm=baseline)
+                        if attenuation == 0:
+                            baseline = power
+                finally:
+                    apply(card.set_initialization, saved.idelay, saved.atten, save=False)
+
+    def noise_screenshot(self, analyzer, path, rbw_pct, corr, carrier_hz=None):
+        # 保留 FSPN 包装器验证过的 SCPI，直接检查错误队列以免设置失败后继续截图。
+        cfg = self.cfg["noise"]
+        inst = analyzer.inst
+        analyzer.Reset()
+        start_hz = cfg["start_hz"]
+        stop_hz = cfg["baseband_stop_hz"] if carrier_hz is None else cfg["phase_stop_hz"]
+        if carrier_hz is None:
+            inst.write(":CONF:PNO:MEAS BAS")
+            inst.write(":INP:SEL ABB")
+        else:
+            inst.write(f":FREQ:CENT {carrier_hz}Hz")
+            inst.write(":INP:ATT:AUTO OFF")
+            inst.write(f":INP:ATT {cfg['phase_attenuation_db']:g}DB")
+            inst.write(":CALC:SNO:DEC:STAT ON")
+        for command in (":SYST:DISP:UPD ON", ":INIT:CONT OFF", ":DISP:WIND:TRAC:Y:SCAL:AUTO ON",
+                        f":FREQ:STAR {start_hz}Hz", f":FREQ:STOP {stop_hz}Hz",
+                        f":SENS:LIST:BWID:RES:RAT {rbw_pct}", f":SENS:SWE:XFAC {corr}"):
+            inst.write(command)
+        check_scpi(inst.query)
+        analyzer.start_measurement(wait=True)
+        check_scpi(inst.query)
+        rs_screenshot(inst, path)
+
+    def configure_scope(self, scope, connections, scale_s, scale_v, termination=1e6):
+        from mdo34_wrapper import AcquisitionMode, Coupling, StopAfter
+
+        cfg = self.cfg["scope"]
+        scope.stop()
+        scope.clear_status()
+        scope.set_acquisition_mode(AcquisitionMode.SAMPLE)
+        scope.set_stop_after(StopAfter.RUN_STOP)
+        scope.horizontal.delay_mode = "OFF"
+        scope.horizontal.scale = scale_s
+        scope.horizontal.position = cfg["trigger_position_pct"]
+        for index in RF_CHANNELS:
+            channel = scope.channel(index + 1)
+            is_connected = index + 1 in connections
+            channel.on = is_connected
+            if is_connected:
+                channel.coupling = Coupling.DC
+                channel.termination = termination
+                channel.set_attenuation(cfg["probe_attenuation"][index + 1])
+                channel.bandwidth = cfg["bandwidth"]
+                channel.scale = scale_v
+                channel.position = 0
+                channel.offset = 0
+                channel.label = connections[index + 1]
+        for slot in range(1, 9):
+            scope.write(f"MEASUrement:MEAS{slot}:STATE OFF")
+        self.check_scope(scope)
+
+    @staticmethod
+    def check_scope(scope):
+        event_code, event_message = scope.get_error()
+        if event_code:
+            raise RuntimeError(f"示波器事件 {event_code}：{event_message}")
+
+    def scope_screenshot(self, scope, path):
+        self.check_scope(scope)
+        write_png(path, scope.save_screenshot())
+
+    def scope_single(self, scope, source, threshold_v, fire):
+        from mdo34_wrapper import TriggerMode
+
+        scope.trigger.set_mode(TriggerMode.NORMAL)
+        scope.trigger.set_edge(source=source, level=threshold_v)
+        self.check_scope(scope)
+        scope.single()
+        try:
+            deadline = monotonic() + self.cfg["scope"]["capture_timeout_s"]
+            while scope.trigger_state() not in ("READY", "ARMED", "ARM"):
+                if monotonic() >= deadline:
+                    raise TimeoutError("示波器未进入待触发状态")
+                sleep(0.05)
+            fire()
+            while scope.is_acquiring():
+                if monotonic() >= deadline:
+                    raise TimeoutError("示波器未采到本次触发")
+                sleep(0.05)
+        finally:
+            scope.stop()
+        self.check_scope(scope)
+
+    @staticmethod
+    def scope_waveform(scope, source):
+        import numpy as np
+
+        scope.write(f"DATA:SOURCE {source}")
+        scope.write("DATA:START 1")
+        scope.write(f"DATA:STOP {scope.horizontal.record_length}")
+        scope.write("DATA:WIDTH 1")
+        scope.write("DATA:ENCDG RIBINARY")
+        step = scope.query_float("WFMOUTPRE:XINCR?")
+        origin = scope.query_float("WFMOUTPRE:XZERO?")
+        offset = scope.query_float("WFMOUTPRE:PT_OFF?")
+        scale = scope.query_float("WFMOUTPRE:YMULT?")
+        vertical_offset = scope.query_float("WFMOUTPRE:YOFF?")
+        vertical_origin = scope.query_float("WFMOUTPRE:YZERO?")
+        counts = scope.inst.query_binary_values("CURVE?", datatype="b", container=np.array)
+        if len(counts) < 2 or not (np.isfinite([step, origin, offset, scale, vertical_offset, vertical_origin]).all()
+                                   and step > 0 and scale > 0):
+            raise RuntimeError(f"示波器波形无效：{source}")
+        return (origin + (np.arange(len(counts)) - offset) * step,
+                vertical_origin + (counts - vertical_offset) * scale)
+
+    def scope_continuous(self, scope):
+        from mdo34_wrapper import StopAfter, TriggerMode
+
+        scope.set_stop_after(StopAfter.RUN_STOP)
+        scope.trigger.set_mode(TriggerMode.AUTO)
+        scope.run()
+        try:
+            sleep(self.cfg["scope"]["settle_s"])
+        finally:
+            scope.stop()
+
+    def fire_timer(self, timer, target):
+        cfg = self.cfg["timer_trigger"]
+        reply = apply(timer.run, [dict(slot=target.slot, pulse_num=1, pulse_period=cfg["period_us"],
+                                       pulse_thigh=cfg["high_us"])], group=cfg["group"])
+        if target.slot not in reply.executed_channels:
+            raise RuntimeError(f"Timer 未触发面板槽 {target.slot}：{reply}")
+
+    def dds_function(self, folder, mixed):
+        import numpy as np
+
+        with self.bench("scope") as (apxi, instruments):
+            card, scope = self.card(apxi, "dds"), instruments["scope"]
+            channel = self.cfg["dds_pulse_channel"]
+            source = self.cfg["scope"]["inputs"][0]
+            cfg = self.cfg["dds_pulses"]
+            self.ready(f"DDS CH{channel} → 示波器 CH{source}，50 Ω 终端。")
+            self.configure_scope(scope, {source: f"DDS CH{channel}"}, cfg["scope_s_div"], cfg["scope_v_div"], 50)
+            with self.output(card, "DDS"):
+                selected = [channel - 1]
+                amplitude = self.cfg["rf_amplitude"]
+                params = [tone(f, amplitude, duration, phase_deg=10) for f, duration in cfg["segments_mhz_us"]]
+                if mixed:
+                    timer = self.card(apxi, "timer")
+                    samples = cfg["wave_samples"]
+                    n = np.arange(samples)
+                    wave = (cfg["wave_amplitude"] * np.exp(-0.5 * ((n - samples / 2) / (samples / 10)) ** 2)
+                            * np.sin(2 * np.pi * cfg["wave_frequency_mhz"] * 1e6 * n / cfg["sample_rate_hz"]))
+                    apply(card.open, selected)
+                    apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples)
+                    params.insert(1, dict(type=0xFF, wave_start_point=0, wave_end_point=samples,
+                                          start_amp=cfg["wave_amplitude"], end_amp=cfg["wave_amplitude"],
+                                          duration_time=samples / cfg["sample_rate_hz"] * 1e6))
+                self.program_rf(card, "DDS", selected, params)
+                fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
+                self.scope_single(scope, f"CH{source}", cfg["trigger_v"], fire)
+                name = "DDS1_AWG1_DDS2" if mixed else "100MHz_100ns_200MHz_200ns"
+                path = self.path(folder, f"CH{channel}_{name}")
+                self.scope_screenshot(scope, path)
+                self.record(path, segments=params, scope_channel=source)
+
+    @staticmethod
+    def program_ldc(card, channels, segments):
+        selected = [ch - 1 for ch in channels]
+        apply(card.open, selected)
+        apply(card.trigger_disable, selected)
+        apply(card.config_sequence, selected, params_table=segments, play_table=list(range(len(segments))))
+        apply(card.trigger_enable, selected)
+
+    def ldc_dc(self, card, channels, voltage):
+        self.program_ldc(card, channels, [ldc_segment(voltage, voltage, 0.1, 1000, 0)])
+        apply(card.trigger)
+        sleep(self.cfg["dc_settle_s"])
+
+    def ldc_range(self, folder):
+        import numpy as np
+
+        with self.bench("scope") as (apxi, instruments):
+            card, scope = self.card(apxi, "ldc"), instruments["scope"]
+            cfg = self.cfg["scope"]
+            source = cfg["inputs"][0]
+            for channel in self.cfg["ldc_channels"]:
+                self.ready(f"LDC CH{channel} → 示波器 CH{source}，高阻。")
+                self.configure_scope(scope, {source: f"LDC CH{channel}"}, cfg["dc_s_div"], cfg["dc_v_div"])
+                scope.measure.configure(1, "MEAN", f"CH{source}")
+                with self.output(card, "LDC"):
+                    for voltage in self.cfg["ldc_test_voltages"]:
+                        self.ldc_dc(card, [channel], voltage)
+                        self.scope_continuous(scope)
+                        _, values = self.scope_waveform(scope, f"CH{source}")
+                        path = self.path(folder, f"CH{channel}_{voltage:+g}V")
+                        self.scope_screenshot(scope, path)
+                        self.record(path, set_v=voltage, measured_v=float(np.mean(values)))
+
+    def scope_connections(self, name, channels):
+        inputs = self.cfg["scope"]["inputs"][:len(channels)]
+        if len(inputs) != len(channels) or len(set(inputs)) != len(inputs):
+            raise ValueError("示波器通道映射不足或重复，请核对“接线与保存”中的 scope.inputs")
+        links = dict(zip(inputs, (f"{name} CH{ch}" for ch in channels)))
+        return links, ", ".join(f"{dut} → 示波器 CH{sc}" for sc, dut in links.items())
+
+    def ldc_ramp(self, folder):
+        with self.bench("scope") as (apxi, instruments):
+            card, scope = self.card(apxi, "ldc"), instruments["scope"]
+            cfg = self.cfg["ldc_ramp"]
+            inputs, description = self.scope_connections("LDC", cfg["channels"])
+            self.ready(description + "。各路高阻输入。")
+            self.configure_scope(scope, inputs, cfg["scope_s_div"], self.cfg["scope"]["dc_v_div"])
+            with self.output(card, "LDC"):
+                self.program_ldc(card, cfg["channels"], [ldc_segment(*segment) for segment in cfg["segments"]])
+                self.scope_single(scope, f"CH{next(iter(inputs))}", cfg["trigger_v"], lambda: apply(card.trigger))
+                self.scope_screenshot(scope, self.path(folder, "线性和指数Ramp_" + "_".join(f"CH{ch}" for ch in cfg["channels"])))
+
+    def ldc_noise(self, folder, baseband):
+        import numpy as np
+        from matplotlib import pyplot as plt
+
+        with self.bench("phase" if baseband else "dmm") as (apxi, instruments):
+            card = self.card(apxi, "ldc")
+            cfg = self.cfg["ldc_noise"]
+            if baseband:
+                for channel in cfg["baseband_channels"]:
+                    self.ready(f"LDC CH{channel} → 相噪仪基带 ABB 输入，确认零伏量程和终端。")
+                    with self.output(card, "LDC"):
+                        self.ldc_dc(card, [channel], 0)
+                        for rbw, corr in self.cfg["noise_modes"]:
+                            path = self.path(folder, f"CH{channel}_0V_RBW{rbw:g}pct_CORR{corr}")
+                            self.noise_screenshot(instruments["phase"], path, rbw, corr)
+                return
+            channel = cfg["time_channel"]
+            self.ready(f"LDC CH{channel} → 3458A DCV 输入，确认有效校准和量程。")
+            with self.output(card, "LDC"):
+                self.ldc_dc(card, [channel], cfg["time_voltage_v"])
+                raw = instruments["dmm"].contRead("DIG", cfg["nplc"], cfg["samples"], cfg["dmm_range_v"])
+            data = [float(value) for value in re.split(r"[,\s]+", raw.strip()) if value]
+            if len(data) != cfg["samples"] or not np.isfinite(data).all() or max(map(abs, data)) > cfg["dmm_range_v"] * 1.2:
+                raise RuntimeError("3458A 样本数量不符、溢出或读数无效")
+            path = self.path(folder, f"CH{channel}_{cfg['nplc']:g}PLC_{cfg['samples']}点")
+            mean_v, vpp_v = np.mean(data), float(np.ptp(data))
+            fig, ax = plt.subplots(figsize=(9, 4), layout="constrained")
+            try:
+                ax.plot(range(1, len(data) + 1), (data - mean_v) * 1e6)
+                ax.set(title=f"LDC CH{channel} / 3458A / {cfg['nplc']:g} PLC / Vpp {vpp_v * 1e6:.3f} uV",
+                       xlabel="Reading number", ylabel="Voltage relative to mean (uV)")
+                ax.grid(alpha=0.3)
+                fig.savefig(path, dpi=150)
+            finally:
+                plt.close(fig)
+            self.record(path, samples_v=data, vpp_v=vpp_v, nplc=cfg["nplc"], set_v=cfg["time_voltage_v"])
+            print(path)
+
+    def synchronized_outputs(self, folder, kind):
+        cfg = self.cfg["ldc_sync" if kind == "LDC" else "ttl_sync"]
+        channels = cfg["channels"]
+        with self.bench("scope") as (apxi, instruments):
+            card, timer, scope = self.card(apxi, kind.lower()), self.card(apxi, "timer"), instruments["scope"]
+            links, description = self.scope_connections(kind, channels)
+            loads = cfg["voltage_and_termination"] if kind == "TTL" else [(None, 1e6)]
+            for voltage, termination in loads:
+                voltage_label = f"{voltage:g}V_" if voltage is not None else ""
+                self.ready(f"{description}。{voltage_label.replace('_', ' ')}终端 {termination:g} Ω，Timer 触发目标槽 {card.slot}。")
+                self.configure_scope(scope, links, cfg["scope_s_div"], cfg["scope_v_div"], termination)
+                with self.output(card, kind):
+                    if kind == "LDC":
+                        segments = [ldc_segment(*segment) for segment in cfg["segments"]]
+                        self.program_ldc(card, channels, segments)
+                    else:
+                        self.program_ttl(card, channels, voltage, cfg["width_ns"], cfg["pulses"])
+                    for attempt in range(1, cfg["shots"] + 1):
+                        self.scope_single(scope, f"CH{next(iter(links))}", cfg["trigger_v"], lambda: self.fire_timer(timer, card))
+                        path = self.path(folder, f"{voltage_label}{termination:g}ohm_第{attempt:02d}次")
+                        self.scope_screenshot(scope, path)
+                        edges = {}
+                        for index, label in links.items():
+                            time_s, voltage_v = self.scope_waveform(scope, f"CH{index}")
+                            transitions = rising_edges(time_s, voltage_v, cfg["trigger_v"])
+                            if not len(transitions):
+                                raise RuntimeError(f"{label} 没有采到上升沿")
+                            edges[label] = float(transitions[0])
+                        self.record(path, first_rising_edge_s=edges, skew_s=max(edges.values()) - min(edges.values()),
+                                    termination_ohm=termination, ttl_voltage_v=voltage, timer_slot=card.slot)
+
+    @staticmethod
+    def program_ttl(card, channels, voltage, width_ns, pulses):
+        selected = [ch - 1 for ch in channels]
+        width_us = width_ns / 1000
+        apply(card.set_output_voltage, voltage)
+        params = [dict(repeat_num=pulses, low_width=width_us, high_width=width_us,
+                       duration_time=2 * width_us * pulses, delay=0)]
+        apply(card.config_sequence, selected, params_table=params, play_table=[0])
+        apply(card.trigger_enable, selected)
+
+    def ttl_isolation(self, folder):
+        from matplotlib import pyplot as plt
+
+        # 隔离电阻须在 DUT 断电时测量，这一科目单独连接万用表。
+        cfg = self.cfg["ttl_isolation"]
+        self.ready(f"APXI 断电并解除外部接地回路。按图纸确认测试点：{cfg['test_points']}。接好 3458A Ω 输入。")
+        instrument, identity = self.open_instrument("dmm")
+        with ExitStack() as stack:
+            stack.callback(instrument.close)
+            instrument_id = identity()
+            if "3458A" not in instrument_id.upper():
+                raise RuntimeError(f"万用表型号不符：{instrument_id}")
+            instrument.write(f"FUNC OHM;RANGE {cfg['range_ohm']};NPLC {cfg['nplc']};NRDGS 1,AUTO;"
+                             "TRIG AUTO;OFORMAT ASCII;MEM OFF;END ON;TARM HOLD")
+            try:
+                instrument.write("TARM SGL,1")
+                reading = float(instrument.read().strip())
+            finally:
+                instrument.write("TARM HOLD")
+        import numpy as np
+
+        if not np.isfinite(reading) or reading < 0:
+            raise RuntimeError(f"隔离电阻读数无效：{reading}")
+        indication = f"> {cfg['range_ohm']:g} ohm (overrange)" if reading >= 1e30 else f"{reading:.6g} ohm"
+        path = self.path(folder, "隔离地_电阻读数")
+        fig = plt.figure(figsize=(9, 2.8))
+        try:
+            fig.text(0.06, 0.72, "TTL isolation ground resistance", fontsize=18)
+            fig.text(0.06, 0.45, f"3458A reading: {indication}", fontsize=14)
+            fig.text(0.06, 0.18, cfg["test_points"], fontsize=11, fontfamily=cfg["plot_font"])
+            fig.savefig(path, dpi=150)
+        finally:
+            plt.close(fig)
+        self.record(path, indication=indication, test_points=cfg["test_points"], raw_meter_reading=reading)
+        print(path)
+
+    def ttl_waveforms(self, folder, test):
+        import numpy as np
+
+        with self.bench("scope") as (apxi, instruments):
+            card, scope = self.card(apxi, "ttl"), instruments["scope"]
+            cfg = self.cfg[f"ttl_{test}"]
+            source = self.cfg["scope"]["inputs"][0]
+            for channel in cfg["channels"]:
+                self.ready(f"TTL CH{channel} → 示波器 CH{source}，终端 {cfg['termination_ohm']:g} Ω。")
+                for voltage in cfg["voltages_v"]:
+                    for width_ns in cfg["widths_ns"]:
+                        scope_div = 2 * width_ns * 1e-9 * cfg["display_cycles"] / 10
+                        self.configure_scope(scope, {source: f"TTL CH{channel}"}, scope_div, cfg["scope_v_div"], cfg["termination_ohm"])
+                        scope.measure.configure(1, "HIGH", f"CH{source}")
+                        scope.measure.configure(2, "LOW", f"CH{source}")
+                        scope.measure.configure(3, "PERIOD", f"CH{source}")
+                        with self.output(card, "TTL"):
+                            self.program_ttl(card, [channel], voltage, width_ns, cfg["pulses"])
+                            periods = []
+                            for _ in range(cfg.get("captures", 1)):
+                                self.scope_single(scope, f"CH{source}", voltage / 2, lambda: apply(card.trigger))
+                                time_s, values = self.scope_waveform(scope, f"CH{source}")
+                                edges = rising_edges(time_s, values, voltage / 2)
+                                periods.extend(np.diff(edges))
+                            if not periods or (test == "jitter" and len(periods) < 2):
+                                raise RuntimeError("未采到完整 TTL 周期")
+                            path = self.path(folder, f"CH{channel}_{voltage:g}V_{width_ns:g}ns")
+                            self.scope_screenshot(scope, path)
+                            details = dict(set_high_v=voltage, high_v=float(np.percentile(values, 95)),
+                                           low_v=float(np.percentile(values, 5)), expected_width_ns=width_ns,
+                                           period_mean_ns=float(np.mean(periods) * 1e9), period_samples=len(periods),
+                                           pulses_in_last_capture=len(edges), programmed_pulses=cfg["pulses"])
+                            if test == "level":
+                                details.update(required_min_high_v=voltage, required_max_low_v=cfg["max_low_v"])
+                            if test == "pulse" and len(edges) != cfg["pulses"]:
+                                self.record(path, **details)
+                                raise RuntimeError("截图已保存，但未看到预期的完整脉冲列。核对时基、输出及触发电平。")
+                            if test == "jitter":
+                                rms_ps = float(np.std(periods, ddof=1) * 1e12)
+                                details.update(period_jitter_rms_ps=rms_ps,
+                                               target_ps=cfg["target_ps"], scope_sample_interval_ps=float((time_s[1] - time_s[0]) * 1e12),
+                                               method="各次采集完整周期的样本标准差，含示波器时基与测量误差")
+                            self.record(path, **details)
+
+    def adc_range(self, folder):
+        import numpy as np
+        from matplotlib import pyplot as plt
+
+        cfg = self.cfg["adc"]
+        mapping = cfg["adc_to_ldc"]
+        with self.bench() as (apxi, _):
+            adc, ldc = self.card(apxi, "adc"), self.card(apxi, "ldc")
+            channels = list(mapping)
+            self.ready("按“接线与保存”中的 adc_to_ldc 完成 LDC → ADC 一一接线并连接共地。")
+            for range_v, input_v in cfg["range_and_input_v"]:
+                with self.output(ldc, "LDC"):
+                    apply(adc.set_input_range, range_v)
+                    self.ldc_dc(ldc, list(mapping.values()), input_v)
+                    measured = adc.get_voltage([ch - 1 for ch in channels])
+                if not measured or set(measured) != {ch - 1 for ch in channels} or not np.isfinite(list(measured.values())).all():
+                    raise RuntimeError("ADC 通道回读不完整或无效")
+                path = self.path(folder, f"量程±{range_v:g}V_输入{input_v:+g}V")
+                readings = [measured[ch - 1] for ch in channels]
+                fig, (ax, table) = plt.subplots(2, 1, figsize=(12, 6), height_ratios=[2, 1], layout="constrained")
+                try:
+                    ax.plot(channels, (np.array(readings) - input_v) * 1e3, "o-")
+                    ax.axhline(0, color="0.5", linestyle="--")
+                    ax.set(title=f"ADC +/-{range_v:g} V, applied {input_v:+g} V", ylabel="Reading minus set point (mV)", xticks=channels)
+                    table.axis("off")
+                    rows = [[f"CH{ch}: {voltage:.6f} V" for ch, voltage in zip(channels[i:i+8], readings[i:i+8])]
+                            for i in range(0, len(channels), 8)]
+                    table.table(cellText=[row + [""] * (8 - len(row)) for row in rows], loc="center")
+                    fig.savefig(path, dpi=150)
+                finally:
+                    plt.close(fig)
+                self.record(path, range_v=range_v, input_set_v=input_v, adc_to_ldc=mapping,
+                            measured_v=dict(zip(channels, readings)))
+                print(path)
+
+    @staticmethod
+    def wait_value(read, predicate, timeout_s, description):
+        deadline = monotonic() + timeout_s
+        while True:
+            value = read()
+            if value is None:
+                raise RuntimeError(f"{description}：寄存器读取失败")
+            if predicate(value):
+                return value
+            if monotonic() >= deadline:
+                raise TimeoutError(f"{description}：超时，最后读数 {value}")
+            sleep(0.1)
+
+    def camera_capture(self, folder):
+        import numpy as np
+        from PIL import Image
+        from zwdx_apxi.cards.camera_image import swap_16bit_pairs_bytes
+
+        cfg = self.cfg["camera"]
+        with self.bench() as (apxi, _):
+            camera = self.card(apxi, "camera")
+            if camera.card_type != 0x0B or (cfg["width"], cfg["height"]) != (4096, 2304):
+                raise ValueError("当前相机流程适用标准 Notebook 的 CXP V3R1 4096×2304 配置")
+            self.ready(f"确认 {camera.name} 为 CXP V3R1，滨松相机已连接并完成照明。"
+                       + ("本步会复位相机卡并初始化。" if cfg["initialize"] else "相机和 DMA 已初始化，使用现有配置。"))
+
+            def read(word):
+                return camera.read_reg(word * 4)
+
+            def write(word, value):
+                apply(camera.write_reg, word * 4, value)
+
+            original_trigger_mode = None
+            try:
+                if cfg["initialize"]:
+                    write(0x00FF, 1)
+                    sleep(0.1)
+                    write(0x00FF, 0)
+                    write(0x001C, cfg["frame_stride_bytes"])
+                    write(0x002C, cfg["result_offset_bytes"])
+                    write(0x0045, 1)
+                    write(0x0045, 0)
+                    write(0x0008, 0x1F)
+                    write(camera.BRAM_REG_CFG_MODE, camera.BRAM_REG_CFG_MODE_MANUAL)
+                    write(camera.BRAM_REG_CFG_EXIT_FLAG, camera.BRAM_REG_CFG_EXIT_FLAG_CLEAR)
+                    write(camera.MB_CXP_CAM_CFG_SATTE_CTRL, 2)
+                    # 使用标准 Notebook 中的 SDK 例程配置 DMA 和滨松寄存器。
+                    camera.start_dma_burst(cfg["width"], cfg["height"])
+                    status = camera.cam_hamamatsu_init({
+                        "CAM_SUBARRAY_H_POS_REG": 0, "CAM_SUBARRAY_H_SIZE_REG": cfg["width"],
+                        "CAM_SUBARRAY_V_POS_REG": 0, "CAM_SUBARRAY_V_SIZE_REG": cfg["height"],
+                        "CAM_GLOBAL_RESET_MODE_REG": camera.GLOBAL_RESET_ON,
+                        "CAM_EXP2_SET_REG": cfg["exposure_steps"],
+                    })
+                    if status != 0:
+                        raise RuntimeError(f"相机初始化返回 {status}")
+                    write(camera.BRAM_REG_CFG_EXIT_FLAG, camera.BRAM_REG_CFG_EXIT_FLAG_SET)
+                    self.wait_value(lambda: read(camera.MB_CXP_CAM_CFG_SATTE_LABLE), lambda value: value == 2,
+                                    cfg["timeout_s"], "相机参数配置")
+                    write(camera.MB_CXP_CAM_CFG_SATTE_CTRL, 3)
+                stride = read(0x001C)
+                if stride != cfg["frame_stride_bytes"] or stride < cfg["width"] * cfg["height"] * 2:
+                    raise RuntimeError(f"相机帧地址步长与固定参数不符：{stride}")
+                baseline = read(0x0124)
+                original_trigger_mode = read(0x00FD)
+                if baseline is None or original_trigger_mode is None:
+                    raise RuntimeError("读不到相机帧计数或触发模式")
+                write(0x00FD, 1)
+                write(0x00FE, 1)
+                write(0x00FE, 0)
+                frame = self.wait_value(lambda: read(0x0124), lambda value: value > baseline,
+                                        cfg["timeout_s"], "软触发后等待新图像")
+                if frame != baseline + 1:
+                    raise RuntimeError(f"一次软触发取得 {frame - baseline} 帧，请检查外部触发和相机状态")
+                size = cfg["width"] * cfg["height"] * 2
+                raw = camera.read_data((frame - 1) * stride, size)
+                if raw is None or len(raw) != size:
+                    raise RuntimeError("相机图像数据不完整")
+            finally:
+                if original_trigger_mode is not None:
+                    write(0x00FE, 0)
+                    write(0x00FD, original_trigger_mode)
+            image = np.frombuffer(swap_16bit_pairs_bytes(raw), dtype=">u2").astype(np.uint16)
+            image = image.reshape(cfg["height"], cfg["width"])
+            path = self.path(folder, f"{camera.name}_实际采集_{cfg['width']}x{cfg['height']}")
+            Image.fromarray(image).save(path)
+            self.record(path, acquired_frame=frame, roi=[cfg["width"], cfg["height"]],
+                        minimum=int(image.min()), maximum=int(image.max()), bit_depth=16)
+            print(path)
+
+    def timer_clock(self, folder):
+        import numpy as np
+
+        cfg = self.cfg["timer_clock"]
+        nominal_hz = cfg["nominal_hz"]
+        first, second = self.cfg["scope"]["inputs"][:2]
+        self.ready(f"按面板说明，在上电前把 {nominal_hz / 1e6:g} MHz 外部参考接入 Timer CH{cfg['reference_in']}。"
+                   "上电后确认锁定状态。输出和参考接入示波器前，核对电平及终端。")
+        with self.bench("scope", "fpl") as (apxi, instruments):
+            self.card(apxi, "timer")
+            scope, analyzer = instruments["scope"], instruments["fpl"]
+            self.configure_scope(scope, {first: f"Timer CH{cfg['level_in']} input", second: f"Timer CH{cfg['sync_out']} sync"},
+                                 cfg["sync_scope_s_div"], cfg["scope_v_div"], cfg["scope_termination_ohm"])
+            self.ready(f"示波器 CH{first} 观察 Timer CH{cfg['level_in']} 输入，CH{second} 观察 CH{cfg['sync_out']}。"
+                       "用分路观察输入和同步输出，保持重复同步信号供示波器采集。")
+            scope.trigger.set_edge(source=f"CH{second}", level=cfg["edge_v"])
+            self.scope_continuous(scope)
+            self.scope_screenshot(scope, self.path(folder, f"Timer_CH{cfg['level_in']}输入_CH{cfg['sync_out']}同步"))
+            self.ready(f"Timer CH{cfg['clock_out']} → 频谱仪。参考信号保持接入 Timer CH{cfg['reference_in']}。")
+            half_span = cfg["spectrum_span_hz"] / 2
+            self.configure_spectrum(analyzer, nominal_hz - half_span, nominal_hz + half_span, cfg["spectrum_rbw_hz"])
+            x, y = self.spectrum_trace(analyzer)
+            peak = int(np.argmax(y))
+            if y[peak] < np.median(y) + self.cfg["spectrum"]["peak_above_floor_db"]:
+                raise RuntimeError("Timer 输出未检出有效载波")
+            self.markers(analyzer, [x[peak]])
+            analyzer.write("CALC:MARK1:COUN ON")
+            try:
+                analyzer.RunOnceSweep()
+                measured_hz = float(analyzer.query("CALC:MARK1:COUN:FREQ?"))
+                check_scpi(analyzer.query)
+                if not (nominal_hz - half_span <= measured_hz <= nominal_hz + half_span):
+                    raise RuntimeError(f"Timer 计数器读数越界：{measured_hz}")
+                path = self.path(folder, f"Timer_CH{cfg['clock_out']}_输出频率")
+                rs_screenshot(analyzer.inst, path)
+                reference_hz = cfg["measured_reference_hz"]
+                self.record(path, measured_hz=measured_hz, nominal_hz=nominal_hz, measured_reference_hz=reference_hz,
+                            error_to_nominal_ppm=(measured_hz / nominal_hz - 1) * 1e6,
+                            error_to_measured_reference_ppm=None if reference_hz is None else (measured_hz / reference_hz - 1) * 1e6)
+            finally:
+                analyzer.write("CALC:MARK1:COUN OFF")
+            self.ready(f"Timer CH{cfg['clock_out']} → 示波器 CH{first}，参考分路 → 示波器 CH{second}。")
+            self.configure_scope(scope, {first: f"Timer CH{cfg['clock_out']}", second: "External reference"},
+                                 cfg["clock_scope_s_div"], cfg["scope_v_div"], cfg["scope_termination_ohm"])
+            scope.trigger.set_edge(source=f"CH{second}", level=cfg["reference_edge_v"])
+            for shot in range(1, cfg["shots"] + 1):
+                self.scope_continuous(scope)
+                signals = [self.scope_waveform(scope, f"CH{ch}") for ch in (first, second)]
+                output_edges, reference_edges = [rising_edges(t, v, level) for (t, v), level in
+                                                 zip(signals, (cfg["edge_v"], cfg["reference_edge_v"]))]
+                period = 1 / nominal_hz
+                if min(len(output_edges), len(reference_edges)) < cfg["minimum_edges"]:
+                    raise RuntimeError("Timer 或参考边沿不足，无法检查周期滑步")
+                start = max(output_edges[0], reference_edges[0]) + period
+                stop = min(output_edges[-1], reference_edges[-1]) - period
+                output_edges = output_edges[(output_edges >= start) & (output_edges <= stop)]
+                reference_edges = reference_edges[(reference_edges >= start - period) & (reference_edges <= stop + period)]
+                matches = np.clip(np.searchsorted(reference_edges, output_edges), 1, len(reference_edges) - 1)
+                left = matches - 1
+                nearest = np.where(abs(output_edges - reference_edges[matches]) < abs(output_edges - reference_edges[left]), matches, left)
+                phase_s = output_edges - reference_edges[nearest]
+                slips = int(np.count_nonzero(np.diff(nearest) != 1))
+                ref_anomalies = int(np.count_nonzero(abs(np.diff(reference_edges) - period) > period / 2))
+                out_anomalies = int(np.count_nonzero(abs(np.diff(output_edges) - period) > period / 2))
+                path = self.path(folder, f"Timer_CH{cfg['clock_out']}_与外参考_第{shot:02d}次")
+                self.scope_screenshot(scope, path)
+                self.record(path, matched_output_edges=len(output_edges), capture_window_s=float(stop - start),
+                            phase_peak_to_peak_s=float(np.ptp(phase_s)), candidate_cycle_slips=slips,
+                            reference_period_anomalies=ref_anomalies, output_period_anomalies=out_anomalies)
+
+
+
