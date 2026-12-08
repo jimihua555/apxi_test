@@ -324,8 +324,14 @@ class FactoryTest:
         analyzer.write("TRIG:SOUR IMM")
         analyzer.SetPowerUnit("DBM")
         analyzer.DelAllMarker()
-        analyzer.SetRefLevel(reference_dbm)
-        analyzer.SetAtten(attenuation_db)
+        current_attenuation_db = float(analyzer.query("INP:ATT?"))
+        # 参考电平上限受输入衰减影响，避免切换期间组合越界。
+        if attenuation_db >= current_attenuation_db:
+            analyzer.SetAtten(attenuation_db)
+            analyzer.SetRefLevel(reference_dbm)
+        else:
+            analyzer.SetRefLevel(reference_dbm)
+            analyzer.SetAtten(attenuation_db)
         analyzer.SetStartAndStopFreq(start_hz, stop_hz)
         analyzer.SetPoints(points)
         analyzer.SetRBWAndVBW(rbw_hz, vbw_hz)
