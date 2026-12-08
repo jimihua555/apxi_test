@@ -108,6 +108,51 @@ def rising_edges(time_s, voltage_v, threshold_v):
     return time_s[indices] + fraction * (time_s[indices + 1] - time_s[indices])
 
 
+def dds_pulse_edges(time_s, voltage_v, carrier_hz, trigger_v):
+    """从同一次采样找首段载波的起止，用于放置示波器时间游标。"""
+    import numpy as np
+
+    period_s = 1 / carrier_hz
+    sample_step_s = time_s[1] - time_s[0]
+    if period_s / sample_step_s < 8:
+        raise ValueError("每个载波周期的采样点不足")
+
+    # 触发后的第 2 至第 4 周期提供载波的实测幅度、相位与直流偏置。
+    fit = (time_s >= period_s) & (time_s < 4 * period_s)
+    if np.count_nonzero(fit) < 20:
+        raise ValueError("触发后没有足够的首段波形")
+    phase = 2 * np.pi * carrier_hz * time_s
+    basis = np.column_stack((np.sin(phase), np.cos(phase), np.ones_like(phase)))
+    coefficients = np.linalg.lstsq(basis[fit], voltage_v[fit], rcond=None)[0]
+    amplitude_v = np.hypot(*coefficients[:2])
+    residual_v = voltage_v - basis @ coefficients
+    if amplitude_v < abs(trigger_v) or np.std(residual_v[fit]) > 0.15 * amplitude_v:
+        raise ValueError("触发后未识别到稳定的首段载波")
+
+    # 半周期内的残差功率持续超过载波功率的一半，表示静默或已经换段。
+    window = round(period_s / (2 * sample_step_s))
+    residual_power = np.convolve(residual_v ** 2, np.ones(window) / window, mode="valid")
+    centers_s = (time_s[:len(residual_power)] + time_s[window - 1:]) / 2
+    limit = amplitude_v ** 2 / 4
+    gaps = np.flatnonzero(np.diff(np.r_[False, residual_power > limit, False])).reshape(-1, 2)
+    gaps = gaps[gaps[:, 1] - gaps[:, 0] >= window]
+    anchor = np.searchsorted(centers_s, 2.5 * period_s)
+    before = gaps[gaps[:, 1] <= anchor, 1]
+    after = gaps[gaps[:, 0] > anchor, 0]
+    if not len(before) or not len(after):
+        raise ValueError("采样内缺少可确认的首段起点或换段边界")
+
+    edges_s = []
+    for index in (before[-1], after[0]):
+        previous, current = residual_power[index - 1:index + 1]
+        fraction = (limit - previous) / (current - previous)
+        edges_s.append(centers_s[index - 1] + fraction * sample_step_s)
+    start_s, stop_s = edges_s
+    if abs(start_s) > period_s or stop_s - start_s < 3 * period_s:
+        raise ValueError("触发附近没有可确认的首段载波")
+    return start_s, stop_s
+
+
 class FactoryTest:
     def __init__(self, settings):
         self.cfg = settings
@@ -921,6 +966,7 @@ class FactoryTest:
         cfg = self.cfg["scope"]
         scope.stop()
         scope.clear_status()
+        scope.cursor.set_function("OFF")
         scope.set_acquisition_mode(AcquisitionMode.SAMPLE)
         scope.set_stop_after(StopAfter.RUN_STOP)
         scope.horizontal.delay_mode = "OFF"
@@ -1015,6 +1061,29 @@ class FactoryTest:
         if target.slot not in reply.executed_channels:
             raise RuntimeError(f"Timer 未触发面板槽 {target.slot}：{reply}")
 
+    def dds_pulse_cursor_delta(self, scope, source, sample_step_s, start_s, stop_s):
+        """在刚停住的波形上标出起止，读回 MDO34 的 Δt（秒）。"""
+        cursor = scope.cursor
+        cursor.set_function("WAVEform")
+        cursor.set_mode("INDependent")
+        cursor.set_source(source)
+        cursor.set_vbar_position(1, start_s)
+        cursor.set_vbar_position(2, stop_s)
+        scope.wait_opc()
+        self.check_scope(scope)
+
+        actual_start_s = cursor.get_vbar_position(1)
+        actual_stop_s = cursor.get_vbar_position(2)
+        delta_s = abs(cursor.get_vbar_delta())
+        self.check_scope(scope)
+        tolerance_s = max(sample_step_s, self.cfg["dds_pulses"]["scope_s_div"] / 100)
+        if not (abs(actual_start_s - start_s) <= tolerance_s
+                and abs(actual_stop_s - stop_s) <= tolerance_s
+                and delta_s > 0
+                and abs(delta_s - abs(actual_stop_s - actual_start_s)) <= 2 * tolerance_s):
+            raise RuntimeError("示波器游标读回与测量边界不一致，请核对时基和缩放")
+        return delta_s
+
     def dds_function(self, folder, mixed):
         import numpy as np
 
@@ -1044,10 +1113,24 @@ class FactoryTest:
                                               duration_time=samples / cfg["sample_rate_hz"] * 1e6))
                     self.program_rf(card, "DDS", selected, params)
                     fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
-                    self.scope_single(scope, f"CH{source}", cfg["trigger_v"], fire)
+                    scope_source = f"CH{source}"
+                    self.scope_single(scope, scope_source, cfg["trigger_v"], fire)
+                    first_mhz, first_us = cfg["segments_mhz_us"][0]
+                    time_s, voltage_v = self.scope_waveform(scope, scope_source)
                     name = "DDS1_AWG1_DDS2" if mixed else "100MHz_100ns_200MHz_200ns"
                     path = self.path(card_folder, f"CH{channel}_{name}")
+                    try:
+                        start_s, stop_s = dds_pulse_edges(time_s, voltage_v, first_mhz * 1e6, cfg["trigger_v"])
+                    except ValueError as error:
+                        result = f"未测出时长（{error}）"
+                    else:
+                        sample_step_s = time_s[1] - time_s[0]
+                        delta_s = self.dds_pulse_cursor_delta(scope, scope_source, sample_step_s, start_s, stop_s)
+                        measured_ns = delta_s * 1e9
+                        target_ns = first_us * 1e3
+                        result = f"设定 {target_ns:g} ns，实测 Δt ≈ {measured_ns:.1f} ns（差值 {measured_ns - target_ns:+.1f} ns）"
                     self.scope_screenshot(scope, path)
+                    print(f"{folder} CH{channel} · {first_mhz:g} MHz · {result}")
 
     @staticmethod
     def program_ldc(card, channels, segments):
