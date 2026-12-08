@@ -963,10 +963,13 @@ class FactoryTest:
             check_scpi(inst.query)
         rs_screenshot(inst, path)
 
-    def configure_scope(self, scope, connections, scale_s, scale_v, termination=1e6, *, high_impedance_input=None):
+    def configure_scope(self, scope, connections, scale_s, scale_v, termination=1e6, *,
+                        positions_div=None, input_terminations=None):
         from mdo34_wrapper import AcquisitionMode, Coupling, StopAfter
 
         cfg = self.cfg["scope"]
+        positions_div = positions_div or {}
+        input_terminations = input_terminations or {}
         scope.stop()
         scope.clear_status()
         scope.cursor.set_function("OFF")
@@ -981,11 +984,11 @@ class FactoryTest:
             channel.on = is_connected
             if is_connected:
                 channel.coupling = Coupling.DC
-                channel.termination = 1e6 if index + 1 == high_impedance_input else termination
+                channel.termination = input_terminations.get(index + 1, termination)
                 channel.set_attenuation(cfg["probe_attenuation"][index + 1])
                 channel.bandwidth = cfg["bandwidth"]
                 channel.scale = scale_v
-                channel.position = 0
+                channel.position = positions_div.get(index + 1, 0)
                 channel.offset = 0
                 channel.label = connections[index + 1]
         for slot in range(1, 9):
@@ -1271,13 +1274,18 @@ class FactoryTest:
                                              or monitor_slot in (10, card.slot)):
                 raise ValueError(f"Timer 监视槽须填 2–18，跳过槽 10 和 LDC 实际槽 {card.slot}")
             display_links = links.copy()
+            positions_div = dict(zip(links, cfg.get("scope_positions_div", ())))
+            input_terminations = {}
             trigger_input = next(iter(links))
             if monitor_input is not None:
                 if (monitor_slot is None or type(monitor_input) is not int or monitor_input not in range(1, 5)
                         or monitor_input in links):
                     raise ValueError("Timer 监视线须有监视槽，并接到独立的示波器 CH1–CH4")
                 display_links[monitor_input] = "Timer Trigger"
-                description += f"，Timer 监视输出 → 示波器 CH{monitor_input}"
+                positions_div[monitor_input] = cfg.get("monitor_position_div", 0)
+                input_terminations[monitor_input] = cfg.get("monitor_termination_ohm", 1e6)
+                description += (f"，Timer 监视输出 → 示波器 CH{monitor_input}"
+                                f"（{input_terminations[monitor_input]:g} Ω）")
                 trigger_input = monitor_input
             loads = (cfg["voltage_and_termination"] if kind == "TTL"
                      else [(None, cfg.get("termination_ohm", 1e6))])
@@ -1289,7 +1297,7 @@ class FactoryTest:
                 edge_v = cfg["trigger_v_by_load"][termination] if "trigger_v_by_load" in cfg else cfg["trigger_v"]
                 scope_trigger_v = cfg["monitor_trigger_v"] if monitor_input is not None else edge_v
                 self.configure_scope(scope, display_links, cfg["scope_s_div"], scale_v, termination,
-                                     high_impedance_input=monitor_input)
+                                     positions_div=positions_div, input_terminations=input_terminations)
                 with self.timer_monitor_route(timer, monitor_slot), self.output(card, kind):
                     if kind == "LDC":
                         segments = [ldc_segment(*segment) for segment in cfg["segments"]]
