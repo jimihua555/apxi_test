@@ -511,7 +511,7 @@ class FactoryTest:
             half_hz = profile["span_hz"] / 2
             self.configure_spectrum(analyzer, freq_hz - half_hz, freq_hz + half_hz, profile["rbw_hz"],
                                     vbw_hz=profile["vbw_hz"], sweep_s=profile["sweep_s"],
-                                    reference_dbm=profile["reference_dbm"], attenuation_db=profile["attenuation_db"], verify=True)
+                                    reference_dbm=profile.get("reference_dbm"), attenuation_db=profile.get("attenuation_db"), verify=True)
         x, y = self.spectrum_trace(analyzer)
         search_hz = max(cfg["narrow_search_hz"], np.median(np.diff(x)) * 1.01)
         candidates = np.flatnonzero(abs(x - freq_hz) <= search_hz)
@@ -528,7 +528,7 @@ class FactoryTest:
         return result
 
     def require_spectrum_settings(self, key):
-        required = ("span_hz", "rbw_hz", "vbw_hz", "reference_dbm", "attenuation_db")
+        required = ("span_hz", "rbw_hz", "vbw_hz")
         profile = self.cfg["spectrum"][key]
         if any(profile[name] is None for name in required):
             raise ValueError(f"Word 未给出全部扫频参数，请先在本测试单元填写频谱量程 spectrum.{key}")
