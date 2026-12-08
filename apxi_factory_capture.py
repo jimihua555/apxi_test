@@ -844,13 +844,15 @@ class FactoryTest:
                                 floor_target_dbm=cfg["floor_target_dbm"])
 
     def dds_attenuation(self, folder):
-        self.require_spectrum_settings("power_attenuation")
+        channel = self.cfg["dds_atten_channel"]
+        freq = self.cfg["rf_reference_mhz"]
+        profile_name = self.tone_profile_name("DDS", channel, freq)
+        if profile_name is None:
+            raise ValueError(f"04 DDS CH{channel} 的 {freq:g} MHz 缺少单音量程，请选择 01 DDS 单音的报告频点")
         with self.bench("fpl") as (apxi, instruments):
             for label, card in self.rf_cards(apxi, "DDS"):
                 card_folder = folder if card.name == self.cfg["cards"]["dds"] else f"{folder}/{label}"
                 analyzer = instruments["fpl"]
-                channel = self.cfg["dds_atten_channel"]
-                freq = self.cfg["rf_reference_mhz"]
                 self.ready(f"{label}（{card.name}）CH{channel} → 频谱仪。")
                 saved = card.get_initialization()
                 if saved is None or len(saved.idelay) != 4 or len(saved.atten) != 4:
@@ -865,7 +867,7 @@ class FactoryTest:
                             values[channel - 1] = attenuation
                             apply(card.set_initialization, saved.idelay, values, save=False)
                             path = self.path(card_folder, f"CH{channel}_{attenuation:g}dB")
-                            power = self.narrow_spectrum(analyzer, freq, path, "power_attenuation",
+                            power = self.narrow_spectrum(analyzer, freq, path, profile_name,
                                                          output_attenuation_db=attenuation, baseline_dbm=baseline)
                             if attenuation == 0:
                                 baseline = power
