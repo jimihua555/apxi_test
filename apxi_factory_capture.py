@@ -636,9 +636,7 @@ class FactoryTest:
                 axes.set(title=f"CH{channel} 实际输出频率与基波功率",
                          xlabel="实测基波频率 (MHz)", ylabel="功率 (dBm)",
                          xlim=(0, frequency_limit), xticks=range(0, frequency_limit + 1, 50))
-                lower_limit_dbm = min(0, min(powers) - 1)
-                upper_padding_db = max(0.5, 0.05 * (max(powers) - lower_limit_dbm))
-                axes.set_ylim(lower_limit_dbm, max(powers) + upper_padding_db)
+                self.set_sweep_db_axis(axes, powers)
                 axes.set_axisbelow(True)
                 axes.grid(alpha=0.35)
                 axes.legend(loc="lower center", bbox_to_anchor=(0.5, -0.22), ncols=2, frameon=False)
@@ -648,6 +646,7 @@ class FactoryTest:
 
             figure, axes = plt.subplots(figsize=(10, 6), layout="constrained")
             try:
+                all_differences = []
                 for result_key, description, color, marker in (
                     ("carrier_to_harmonic_db", "基波减最大谐波", "#4472c4", "o"),
                     ("carrier_to_spur_db", "基波减最大非谐波杂散", "#bf6333", "s"),
@@ -655,17 +654,30 @@ class FactoryTest:
                     # 未覆盖或未检出的峰用空值表示，折线在这些频点断开。
                     differences = [measurements.get(frequency_mhz, {}).get(result_key)
                                    for frequency_mhz in sweep_frequencies]
+                    all_differences.extend(differences)
                     axes.plot(sweep_frequencies, differences, label=description, color=color, marker=marker,
                               markersize=4, linewidth=1.2)
                 axes.set(title=f"CH{channel} 基波与带内谐波、杂散的功率差",
                          xlabel="设定输出频率 (MHz)", ylabel="功率差 (dB)",
                          xlim=(0, frequency_limit), xticks=range(0, frequency_limit + 1, 50))
+                self.set_sweep_db_axis(axes, all_differences)
                 axes.set_axisbelow(True)
                 axes.grid(alpha=0.35)
                 axes.legend(loc="lower center", bbox_to_anchor=(0.5, -0.22), ncols=2, frameon=False)
                 figure.savefig(self.path(folder, f"CH{channel}_谐波与杂散功率差"), dpi=150)
             finally:
                 plt.close(figure)
+
+    @staticmethod
+    def set_sweep_db_axis(axes, values):
+        """纵轴每格 2 dB，并在有效数据上下至少留一格。"""
+        from math import ceil, floor, isfinite
+
+        valid_values = [value for value in values if value is not None and isfinite(value)]
+        step_db = 2
+        lower_db = (floor(min(valid_values, default=2) / step_db) - 1) * step_db
+        upper_db = (ceil(max(valid_values, default=2) / step_db) + 1) * step_db
+        axes.set(ylim=(lower_db, upper_db), yticks=range(lower_db, upper_db + 1, step_db))
 
     def dds_isolation(self, folder, label, card, analyzer, freq, amplitude):
         def capture(name):
