@@ -175,15 +175,20 @@ class FactoryTest:
             raise ValueError(f"找不到 {key} 板卡 {name}，请核对固定参数与板卡清单")
         return apxi.cards[name]
 
-    def rf_cards(self, apxi, kind):
+    def rf_cards(self, apxi, kind, *, awg_card_name=None):
         if kind == "DDS":
             yield self.cfg["dds_label"], self.card(apxi, "dds")
             return
-        names = [name for name in self.cfg["awg_sections"].values() if name is not None]
+        sections = self.cfg["awg_sections"]
+        if awg_card_name is not None:
+            sections = {label: name for label, name in sections.items() if name == awg_card_name}
+            if not sections:
+                raise ValueError(f"AWG 板卡 {awg_card_name} 未在固定参数 awg_sections 中配置")
+        names = [name for name in sections.values() if name is not None]
         if len(names) != len(set(names)) or not names:
             raise ValueError("请为报告中的 AWG 分别配置板卡名称")
         missing = set(names) - set(apxi.cards)
-        for label, name in self.cfg["awg_sections"].items():
+        for label, name in sections.items():
             if name in apxi.cards:
                 yield label, apxi.cards[name]
         if missing:
@@ -367,7 +372,8 @@ class FactoryTest:
             raise MeasurementUnavailable(f"Word 未给出 {kind} CH{channel} {frequency_mhz:g} MHz 的有效频谱设置，请在固定参数中填写")
         return profile_name, self.configure_report_spectrum(analyzer, profile_name)
 
-    def single_tone_screenshot(self, analyzer, kind, channel, frequency_mhz, path, *, profile_name=None):
+    def single_tone_screenshot(self, analyzer, kind, channel, frequency_mhz, path, *,
+                               profile_name=None, measure_thd=True):
         import numpy as np
 
         cfg = self.cfg["spectrum"]
@@ -422,7 +428,7 @@ class FactoryTest:
                     display_bottom_dbm=cfg.get("display_bottom_dbm", -100),
                     trace_bin_hz=step_hz, median_trace_dbm=floor,
                     carrier_detected=True)
-        if path is None:
+        if path is None or not measure_thd:
             return result
         try:
             analyzer.SetCenterFreq(freq_hz)
@@ -483,11 +489,15 @@ class FactoryTest:
             raise ValueError(f"Word 未给出全部扫频参数，请先在固定参数中填写 spectrum.{key}")
 
     def rf_items(self, kind, item, folder):
+        single_tone = self.cfg.get("single_tone", {}).get(kind) if item == "tone" else None
+        if single_tone is not None and not isinstance(single_tone, dict):
+            raise ValueError(f"Shell2 的 single_tone[{kind!r}] 请填写 None 或包含 frequency_mhz 的字典")
+        awg_card_name = single_tone.get("card_name") if kind == "AWG" and single_tone is not None else None
         if item == "isolation" and kind == "AWG" and not self.cfg["spectrum"].get("awg_isolation_profiles"):
             self.require_spectrum_settings("isolation")
         unavailable = []
         with self.bench("phase" if item == "phase" else "fpl") as (apxi, instruments):
-            for label, card in self.rf_cards(apxi, kind):
+            for label, card in self.rf_cards(apxi, kind, awg_card_name=awg_card_name):
                 try:
                     self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments)
                 except MeasurementUnavailable as error:
@@ -526,8 +536,29 @@ class FactoryTest:
             raise MeasurementUnavailable("以下测点需要复测：\n" + "\n".join(unavailable))
 
     def tone_channel(self, kind, folder, label, card, analyzer, channel, amplitude):
-        shot_frequencies = self.cfg["rf_frequencies_mhz"]
-        sweep_frequencies = self.cfg.get("dds_sweep_frequencies_mhz", ()) if kind == "DDS" else ()
+        single_tone = self.cfg.get("single_tone", {}).get(kind)
+        single_tone_profile = None
+        if single_tone is None:
+            shot_frequencies = self.cfg["rf_frequencies_mhz"]
+            sweep_frequencies = self.cfg.get("dds_sweep_frequencies_mhz", ()) if kind == "DDS" else ()
+        else:
+            frequency_mhz = single_tone.get("frequency_mhz")
+            if (isinstance(frequency_mhz, bool) or not isinstance(frequency_mhz, (int, float))
+                    or not 0 < frequency_mhz < float("inf")):
+                raise ValueError(f"Shell2 的 single_tone[{kind!r}].frequency_mhz 请填写大于 0 的 MHz 数值")
+            report_profile = self.tone_profile_name(kind, channel, frequency_mhz, card_name=card.name)
+            single_tone_profile = report_profile or single_tone.get("spectrum_profile")
+            profiles = self.cfg["spectrum"]["profiles"]
+            if not isinstance(single_tone_profile, str) or single_tone_profile not in profiles:
+                raise ValueError(f"{kind} CH{channel} {frequency_mhz:g} MHz 缺少量程，请在 Shell2 的 "
+                                 f"single_tone[{kind!r}] 中填写 Shell3 已定义的 spectrum_profile 名称")
+            profile = profiles[single_tone_profile]
+            start_hz = profile["start_hz"]
+            stop_hz = start_hz + profile["span_hz"]
+            if not start_hz / 1e6 <= frequency_mhz <= stop_hz / 1e6:
+                raise ValueError(f"{frequency_mhz:g} MHz 超出量程 {single_tone_profile} 的频率范围")
+            shot_frequencies = (frequency_mhz,)
+            sweep_frequencies = ()
         frequencies = sorted(set(shot_frequencies).union(sweep_frequencies)) if sweep_frequencies else shot_frequencies
         unavailable = []
         power_points = []
@@ -536,20 +567,22 @@ class FactoryTest:
             for frequency_mhz in frequencies:
                 take_screenshot = frequency_mhz in shot_frequencies
                 profile_frequency = frequency_mhz if take_screenshot else (10 if frequency_mhz <= 40 else 50)
-                profile_name = self.tone_profile_name(kind, channel, profile_frequency, card_name=card.name)
+                profile_name = single_tone_profile or self.tone_profile_name(
+                    kind, channel, profile_frequency, card_name=card.name)
                 if profile_name is None:
                     unavailable.append(f"{label} CH{channel} {frequency_mhz:g} MHz 缺少报告频谱设置")
                     continue
                 params = awg_tone(frequency_mhz, amplitude) if kind == "AWG" else tone(frequency_mhz, amplitude)
-                path = self.path(folder, f"{frequency_mhz:g}MHz_CH{channel}") if take_screenshot else None
+                path = self.path(folder, f"{frequency_mhz:.15g}MHz_CH{channel}") if take_screenshot else None
                 try:
                     with self.output(card, kind) if kind == "AWG" else nullcontext():
                         self.program_rf(card, kind, [channel - 1], [params])
                         apply(card.trigger)
                         if kind == "AWG":
                             sleep(self.cfg.get("awg_settle_s", 1))
-                        result = self.single_tone_screenshot(analyzer, kind, channel, frequency_mhz, path,
-                                                             profile_name=profile_name)
+                        result = self.single_tone_screenshot(
+                            analyzer, kind, channel, frequency_mhz, path, profile_name=profile_name,
+                            measure_thd=single_tone is None)
                 except MeasurementUnavailable as error:
                     unavailable.append(f"{label} CH{channel} {error}")
                     continue
