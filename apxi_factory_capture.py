@@ -873,30 +873,44 @@ class FactoryTest:
                         apply(card.set_initialization, saved.idelay, saved.atten, save=False)
 
     def noise_screenshot(self, analyzer, path, rbw_pct, corr, carrier_hz=None):
-        # 相噪应用的载波是 :SENS:FREQ:CARR（FSWP-26 fw3.02 实测），:FREQ:CENT 在该应用返回 -200。
-        # 直接检查错误队列，以免设置失败后继续截图。
         cfg = self.cfg["noise"]
         inst = analyzer.inst
+        is_fswp = carrier_hz is not None and "FSWP" in inst.query("*IDN?").upper()
         analyzer.Reset()
         start_hz = cfg["start_hz"]
         stop_hz = cfg["baseband_stop_hz"] if carrier_hz is None else cfg["phase_stop_hz"]
+        inst.write(":CONF:PNO:MEAS BAS" if carrier_hz is None else ":CONF:PNO:MEAS PNO")
+        inst.write(":INIT:CONT OFF")
         if carrier_hz is None:
-            inst.write(":CONF:PNO:MEAS BAS")
             inst.write(":INP:SEL ABB")
         else:
-            inst.write(":CONF:PNO:MEAS PNO")
-            inst.write(f":SENS:FREQ:CARR {carrier_hz}Hz")
-            inst.write(":SENS:FREQ:CARR:TRAC:STAT OFF")
+            if is_fswp:
+                # 先停止连续测量，再设置固定载波。实际载波在单次采集后读回。
+                inst.write(":ABOR")
+                inst.write(":SENS:ADJ:CONF:FREQ:AUT:STAT OFF")
+                inst.write(f":SENS:FREQ:CENT {carrier_hz:.15g} HZ")
+            else:
+                inst.write(f":SENS:FREQ:CARR {carrier_hz}Hz")
+                inst.write(":SENS:FREQ:CARR:TRAC:STAT OFF")
             inst.write(":INP:ATT:AUTO OFF")
             inst.write(f":INP:ATT {cfg['phase_attenuation_db']:g}DB")
             inst.write(":CALC:SNO:DEC:STAT ON")
-        for command in (":SYST:DISP:UPD ON", ":INIT:CONT OFF", ":DISP:WIND:TRAC:Y:SCAL:AUTO ON",
+        for command in (":SYST:DISP:UPD ON", ":DISP:WIND:TRAC:Y:SCAL:AUTO ON",
                         f":FREQ:STAR {start_hz}Hz", f":FREQ:STOP {stop_hz}Hz",
                         f":SENS:LIST:BWID:RES:RAT {rbw_pct}", f":SENS:SWE:XFAC {corr}"):
             inst.write(command)
         check_scpi(inst.query)
         analyzer.start_measurement(wait=True)
         check_scpi(inst.query)
+        if is_fswp:
+            measured_hz = float(inst.query(":SENS:FREQ:CENT?"))
+            tolerance_hz = max(1e3, carrier_hz * 1e-4)
+            if not abs(measured_hz - carrier_hz) <= tolerance_hz:
+                raise MeasurementUnavailable(
+                    f"FSWP 未确认 {carrier_hz / 1e6:g} MHz 载波，"
+                    f"测量后读回 {measured_hz / 1e6:g} MHz，请核对 RF 输入信号"
+                )
+            check_scpi(inst.query)
         rs_screenshot(inst, path)
 
     def configure_scope(self, scope, connections, scale_s, scale_v, termination=1e6):
