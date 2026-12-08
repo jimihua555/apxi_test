@@ -175,7 +175,7 @@ class FactoryTest:
             raise ValueError(f"找不到 {key} 板卡 {name}，请核对固定参数与板卡清单")
         return apxi.cards[name]
 
-    def rf_cards(self, apxi, kind, *, single_tone_card_name=None):
+    def rf_cards(self, apxi, kind, *, board_names=None, single_tone_card_name=None):
         from zwdx_apxi.device import CARD_TYPES
 
         if kind == "DDS":
@@ -184,7 +184,7 @@ class FactoryTest:
             sections = self.cfg["awg_sections"]
         labels = {name: label for label, name in sections.items() if name is not None}
 
-        selected = self.cfg.get("rf_board_names", {}).get(kind)
+        selected = board_names if board_names is not None else self.cfg.get("rf_board_names", {}).get(kind)
         if selected is None:
             selected = single_tone_card_name
         if selected is None:
@@ -194,7 +194,7 @@ class FactoryTest:
         if (not isinstance(selected, (list, tuple)) or not selected
                 or any(not isinstance(name, str) or not name for name in selected)
                 or len(set(selected)) != len(selected)):
-            raise ValueError(f"Shell2 的 rf_board_names[{kind!r}] 请填写板卡名或不重复的板卡名列表")
+            raise ValueError(f"{kind} 板卡请填写一个 SDK 板名或不重复的板卡名列表")
 
         connected = {name: card for name, card in apxi.cards.items()
                      if CARD_TYPES.get(card.card_type, ("",))[0] == kind.lower()}
@@ -205,14 +205,15 @@ class FactoryTest:
         for name in selected:
             yield labels.get(name, f"{kind}_{name}"), connected[name]
 
-    def rf_channels(self, kind):
-        channels = self.cfg["rf_channels"][kind]
+    def rf_channels(self, kind, channels=None):
+        if channels is None:
+            channels = self.cfg["rf_channels"][kind]
         if type(channels) is int:
             channels = (channels,)
         if (not isinstance(channels, (tuple, list)) or not channels
                 or any(type(channel) is not int or not 1 <= channel <= len(RF_CHANNELS) for channel in channels)
                 or len(set(channels)) != len(channels)):
-            raise ValueError(f"Shell2 的 rf_channels[{kind!r}] 请填写 1 至 4 的通道号或不重复的通道列表")
+            raise ValueError(f"{kind} 通道请填写 1 至 4 的通道号或不重复的通道列表")
         return channels
 
     def path(self, folder, name):
@@ -507,36 +508,42 @@ class FactoryTest:
         if any(profile[name] is None for name in required):
             raise ValueError(f"Word 未给出全部扫频参数，请先在固定参数中填写 spectrum.{key}")
 
-    def rf_items(self, kind, item, folder):
-        single_tone = self.cfg.get("single_tone", {}).get(kind) if item == "tone" else None
+    def rf_items(self, kind, item, folder, *, board_names=None, channels=None, single_tone=None):
+        if item == "tone":
+            # 兼容以前直接调用 tone 的 Notebook 和运行配置。
+            if single_tone is None:
+                single_tone = self.cfg.get("single_tone", {}).get(kind)
+            if self.cfg.get("rf_plot_only", False):
+                item = "tone_plots"
         if type(single_tone) in (int, float):
             single_tone = {"frequency_mhz": single_tone}
         if single_tone is not None and not isinstance(single_tone, dict):
-            raise ValueError(f"Shell2 的 single_tone[{kind!r}] 请填写 None、MHz 数值或单点设置字典")
-        if single_tone is not None and self.cfg.get("rf_plot_only", False):
-            raise ValueError(f"只绘图需要整轮扫频，请将 Shell2 的 single_tone[{kind!r}] 设为 None")
+            raise ValueError(f"{kind} 的单点频率请填写 MHz 数值或单点设置字典")
+        if single_tone is not None and item == "tone_plots":
+            raise ValueError("扫频绘图使用整段频率，请将 single_tone 设为 None")
         single_tone_card_name = single_tone.get("card_name") if single_tone is not None else None
         if item == "isolation" and kind == "AWG" and not self.cfg["spectrum"].get("awg_isolation_profiles"):
             self.require_spectrum_settings("isolation")
         unavailable = []
+        channels = self.rf_channels(kind, channels)
         with self.bench("phase" if item == "phase" else "fpl") as (apxi, instruments):
-            for label, card in self.rf_cards(apxi, kind, single_tone_card_name=single_tone_card_name):
+            for label, card in self.rf_cards(apxi, kind, board_names=board_names,
+                                             single_tone_card_name=single_tone_card_name):
                 try:
-                    self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments, single_tone)
+                    self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments, channels, single_tone)
                 except MeasurementUnavailable as error:
                     unavailable.append(str(error))
         if unavailable:
             raise MeasurementUnavailable("\n".join(unavailable))
 
-    def _rf_card_items(self, kind, item, folder, label, card, instruments, single_tone):
+    def _rf_card_items(self, kind, item, folder, label, card, instruments, channels, single_tone):
         amplitude = self.cfg["rf_amplitude"]
         frequency_mhz = self.cfg["rf_reference_mhz"]
-        channels = self.rf_channels(kind)
         if item == "isolation" and kind == "DDS":
-            self.dds_isolation(folder, label, card, instruments["fpl"], frequency_mhz, amplitude)
+            self.dds_isolation(folder, label, card, instruments["fpl"], frequency_mhz, amplitude, channels=channels)
             return
         if item == "isolation":
-            self.isolation(kind, folder, label, card, instruments["fpl"], frequency_mhz, amplitude)
+            self.isolation(kind, folder, label, card, instruments["fpl"], frequency_mhz, amplitude, channels=channels)
             return
         if item == "imd":
             self.multitone(folder, label, card, instruments["fpl"], channels)
@@ -555,26 +562,28 @@ class FactoryTest:
                         self.noise_screenshot(instruments["phase"], path, ratio, corr, carrier_hz=frequency_mhz * 1e6)
             else:
                 unavailable.extend(self.tone_channel(
-                    kind, folder, label, card, instruments["fpl"], channel, amplitude, single_tone))
+                    kind, folder, label, card, instruments["fpl"], channel, amplitude, single_tone, item=item))
         if unavailable:
             raise MeasurementUnavailable("以下测点需要复测：\n" + "\n".join(unavailable))
 
-    def tone_channel(self, kind, folder, label, card, analyzer, channel, amplitude, single_tone):
+    def tone_channel(self, kind, folder, label, card, analyzer, channel, amplitude, single_tone, *, item):
         single_tone_profile = None
         if single_tone is None:
             report_frequencies = self.cfg["rf_frequencies_mhz"]
-            sweep_frequencies = self.cfg.get("rf_sweep_frequencies_mhz", self.cfg.get("dds_sweep_frequencies_mhz", ()))
+            sweep_frequencies = ()
+            if item != "tone_screenshots":
+                sweep_frequencies = self.cfg.get("rf_sweep_frequencies_mhz", self.cfg.get("dds_sweep_frequencies_mhz", ()))
         else:
             frequency_mhz = single_tone.get("frequency_mhz")
             if (isinstance(frequency_mhz, bool) or not isinstance(frequency_mhz, (int, float))
                     or not 0 < frequency_mhz < float("inf")):
-                raise ValueError(f"Shell2 的 single_tone[{kind!r}].frequency_mhz 请填写大于 0 的 MHz 数值")
+                raise ValueError(f"{kind} 的单点频率请填写大于 0 的 MHz 数值")
             report_profile = self.tone_profile_name(kind, channel, frequency_mhz, card_name=card.name)
             single_tone_profile = report_profile or single_tone.get("spectrum_profile")
             profiles = self.cfg["spectrum"]["profiles"]
             if not isinstance(single_tone_profile, str) or single_tone_profile not in profiles:
-                raise ValueError(f"{kind} CH{channel} {frequency_mhz:g} MHz 缺少量程，请在 Shell2 的 "
-                                 f"single_tone[{kind!r}] 中填写 Shell3 已定义的 spectrum_profile 名称")
+                raise ValueError(f"{kind} CH{channel} {frequency_mhz:g} MHz 缺少量程，请在单点设置中填写 "
+                                 "Shell3 已定义的 spectrum_profile 名称")
             profile = profiles[single_tone_profile]
             start_hz = profile["start_hz"]
             stop_hz = start_hz + profile["span_hz"]
@@ -582,7 +591,7 @@ class FactoryTest:
                 raise ValueError(f"{frequency_mhz:g} MHz 超出量程 {single_tone_profile} 的频率范围")
             report_frequencies = (frequency_mhz,)
             sweep_frequencies = ()
-        plot_only = self.cfg.get("rf_plot_only", False)
+        plot_only = item == "tone_plots"
         if plot_only:
             if not sweep_frequencies:
                 raise ValueError("只绘图需要扫频点，请检查 Shell3 的 RF_SWEEP_MHZ")
@@ -688,7 +697,9 @@ class FactoryTest:
         upper_db = (ceil(max(valid_values, default=2) / step_db) + 1) * step_db
         axes.set(ylim=(lower_db, upper_db), yticks=range(lower_db, upper_db + 1, step_db))
 
-    def dds_isolation(self, folder, label, card, analyzer, freq, amplitude):
+    def dds_isolation(self, folder, label, card, analyzer, freq, amplitude, *, channels=None):
+        channels = self.rf_channels("DDS", channels)
+
         def capture(name):
             analyzer.RunOnceSweep()
             self.markers(analyzer, [freq * 1e6])
@@ -706,7 +717,7 @@ class FactoryTest:
                     capture(f"串扰_CH{driver}_到_CH{probe}")
 
         def capture_shutdown_round(stage):
-            for channel in self.rf_channels("DDS"):
+            for channel in channels:
                 self.ready(f"{label} {stage}：将频谱仪接到 CH{channel}。")
                 self.configure_tone_spectrum(analyzer, "DDS", channel, freq)
                 capture(f"{stage}_CH{channel}_{freq:g}MHz")
@@ -728,7 +739,8 @@ class FactoryTest:
             apply(card.trigger)
             capture_shutdown_round("03_零幅度_物理开启")
 
-    def isolation(self, kind, folder, label, card, analyzer, freq, amplitude):
+    def isolation(self, kind, folder, label, card, analyzer, freq, amplitude, *, channels=None):
+        channels = self.rf_channels(kind, channels)
         profile_by_board = self.cfg["spectrum"].get("awg_isolation_profiles")
         profiles = profile_by_board[self.awg_report_board(card.name)] if profile_by_board else None
         crosstalk = profiles["crosstalk"] if profiles else "isolation"
@@ -743,7 +755,7 @@ class FactoryTest:
                     self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
                     path = self.path(folder, f"串扰_CH{driver}_到_CH{probe}")
                     self.narrow_spectrum(analyzer, freq, path, crosstalk, baseline_dbm=baseline)
-        for channel in self.rf_channels(kind):
+        for channel in channels:
             self.ready(f"{label} CH{channel} → 频谱仪。读取开启状态的基准功率，然后截图记录物理关断。")
             profile = crosstalk if channel in self.cfg["awg_zero_amplitude_off_channels"] else shutdown
             with self.output(card, kind):
