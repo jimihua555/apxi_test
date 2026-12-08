@@ -1098,24 +1098,35 @@ class FactoryTest:
                 self.configure_scope(scope, {source: f"DDS CH{channel}"}, cfg["scope_s_div"], cfg["scope_v_div"], 50)
                 with self.output(card, "DDS"):
                     selected = [channel - 1]
-                    amplitude = self.cfg["rf_amplitude"]
-                    params = [tone(f, amplitude, duration, phase_deg=10) for f, duration in cfg["segments_mhz_us"]]
                     if mixed:
                         timer = self.card(apxi, "timer")
                         samples = cfg["wave_samples"]
                         n = np.arange(samples)
-                        wave = (cfg["wave_amplitude"] * np.exp(-0.5 * ((n - samples / 2) / (samples / 10)) ** 2)
+                        wave = (np.exp(-0.5 * ((n - samples / 2) / (samples / 10)) ** 2)
                                 * np.sin(2 * np.pi * cfg["wave_frequency_mhz"] * 1e6 * n / cfg["sample_rate_hz"]))
                         apply(card.open, selected)
-                        apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples)
-                        params.insert(1, dict(type=0xFF, wave_start_point=0, wave_end_point=samples,
-                                              start_amp=cfg["wave_amplitude"], end_amp=cfg["wave_amplitude"],
-                                              duration_time=samples / cfg["sample_rate_hz"] * 1e6))
+                        apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples,
+                              delay_time=0, play_contine=False)
+
+                        # SDK 标准混合序列：首尾是相同的 100 MHz、100 ns DDS 段。
+                        dds_pulse = dict(type=0x00, start_freq=100, end_freq=100, freq_ramp_time=1000,
+                                         freq_ramp_cnt=1024, start_amp=1, end_amp=1, amp_ramp_time=5000,
+                                         amp_ramp_cnt=1024, phase=10, duration_time=0.1)
+                        # 波形下载用样点数，混合序列的结束位置按标准示例取样点数 / 16。
+                        awg_pulse = dict(type=0xFF, wave_start_point=0, wave_end_point=round(samples / 16),
+                                         freq_ramp_time=1000, freq_ramp_cnt=1024,
+                                         start_amp=cfg["wave_amplitude"], end_amp=1, amp_ramp_time=5000,
+                                         amp_ramp_cnt=1024, phase=10, duration_time=0.1)
+                        params = [dds_pulse, awg_pulse, dds_pulse.copy()]
+                    else:
+                        amplitude = self.cfg["rf_amplitude"]
+                        params = [tone(f, amplitude, duration, phase_deg=10) for f, duration in cfg["segments_mhz_us"]]
                     self.program_rf(card, "DDS", selected, params)
                     fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
                     scope_source = f"CH{source}"
                     self.scope_single(scope, scope_source, cfg["trigger_v"], fire)
-                    first_mhz, first_us = cfg["segments_mhz_us"][0]
+                    first_mhz = params[0]["start_freq"]
+                    first_us = params[0]["duration_time"]
                     time_s, voltage_v = self.scope_waveform(scope, scope_source)
                     name = "DDS1_AWG1_DDS2" if mixed else "100MHz_100ns_200MHz_200ns"
                     path = self.path(card_folder, f"CH{channel}_{name}")
