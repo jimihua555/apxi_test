@@ -533,7 +533,8 @@ class FactoryTest:
         if any(profile[name] is None for name in required):
             raise ValueError(f"Word 未给出全部扫频参数，请先在本测试单元填写频谱量程 spectrum.{key}")
 
-    def rf_items(self, kind, item, folder, *, board_names=None, channels=None, single_tone=None):
+    def rf_items(self, kind, item, folder, *, board_names=None, channels=None, single_tone=None,
+                 isolation_steps=None):
         if item == "tone":
             # 兼容以前直接调用 tone 的 Notebook 和运行配置。
             if single_tone is None:
@@ -547,6 +548,14 @@ class FactoryTest:
         if single_tone is not None and item == "tone_plots":
             raise ValueError("扫频绘图使用整段频率，请将 single_tone 设为 None")
         single_tone_card_name = single_tone.get("card_name") if single_tone is not None else None
+        if type(isolation_steps) is int:
+            isolation_steps = (isolation_steps,)
+        if isolation_steps is not None and (
+            item != "isolation" or not isinstance(isolation_steps, (tuple, list)) or not isolation_steps
+            or any(type(step) is not int or step not in (1, 2) for step in isolation_steps)
+            or len(set(isolation_steps)) != len(isolation_steps)
+        ):
+            raise ValueError("隔离度步骤请填 1（正常幅度物理关断）、2（串扰）或 (1, 2)")
         if item == "isolation" and kind == "AWG" and not self.cfg["spectrum"].get("awg_isolation_profiles"):
             self.require_spectrum_settings("isolation")
         unavailable = []
@@ -555,20 +564,25 @@ class FactoryTest:
             for label, card in self.rf_cards(apxi, kind, board_names=board_names,
                                              single_tone_card_name=single_tone_card_name):
                 try:
-                    self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments, channels, single_tone)
+                    self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments,
+                                        channels, single_tone, isolation_steps)
                 except MeasurementUnavailable as error:
                     unavailable.append(str(error))
         if unavailable:
             raise MeasurementUnavailable("\n".join(unavailable))
 
-    def _rf_card_items(self, kind, item, folder, label, card, instruments, channels, single_tone):
+    def _rf_card_items(self, kind, item, folder, label, card, instruments, channels, single_tone, isolation_steps):
         amplitude = self.cfg["rf_amplitude"]
         frequency_mhz = self.cfg["rf_reference_mhz"]
-        if item == "isolation" and kind == "DDS":
-            self.dds_isolation(folder, label, card, instruments["fpl"], frequency_mhz, amplitude, channels=channels)
-            return
         if item == "isolation":
-            self.isolation(kind, folder, label, card, instruments["fpl"], frequency_mhz, amplitude, channels=channels)
+            steps = (2, 1) if isolation_steps is None else isolation_steps
+            for step in steps:
+                if kind == "DDS":
+                    self.dds_isolation(folder, label, card, instruments["fpl"], frequency_mhz, amplitude,
+                                       channels=channels, step=step)
+                else:
+                    self.isolation(kind, folder, label, card, instruments["fpl"], frequency_mhz, amplitude,
+                                   channels=channels, step=step)
             return
         if item == "imd":
             self.multitone(folder, label, card, instruments["fpl"], channels)
@@ -722,7 +736,7 @@ class FactoryTest:
         upper_db = (ceil(max(valid_values, default=2) / step_db) + 1) * step_db
         axes.set(ylim=(lower_db, upper_db), yticks=range(lower_db, upper_db + 1, step_db))
 
-    def dds_isolation(self, folder, label, card, analyzer, freq, amplitude, *, channels=None):
+    def dds_isolation(self, folder, label, card, analyzer, freq, amplitude, *, channels=None, step=None):
         channels = self.rf_channels("DDS", channels)
 
         def capture(name):
@@ -730,71 +744,62 @@ class FactoryTest:
             self.markers(analyzer, [freq * 1e6])
             rs_screenshot(analyzer.inst, self.path(folder, name))
 
-        for driver, probes in self.cfg["isolation_probe_channels"]["DDS"].items():
-            self.ready(f"{label} CH{driver} → 频谱仪。确认接线后拍摄激励基线。")
-            self.configure_tone_spectrum(analyzer, "DDS", driver, freq)
-            with self.output(card, "DDS"):
-                self.program_rf(card, "DDS", [driver - 1], [tone(freq, amplitude)])
-                apply(card.trigger)
-                capture(f"串扰_CH{driver}_基线")
-                for probe in probes:
-                    self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
-                    capture(f"串扰_CH{driver}_到_CH{probe}")
-
-        def capture_shutdown_round(stage):
-            for channel in channels:
-                self.ready(f"{label} {stage}：将频谱仪接到 CH{channel}。")
-                self.configure_tone_spectrum(analyzer, "DDS", channel, freq)
-                capture(f"{stage}_CH{channel}_{freq:g}MHz")
+        if step != 1:
+            for driver, probes in self.cfg["isolation_probe_channels"]["DDS"].items():
+                self.ready(f"{label} CH{driver} → 频谱仪。确认接线后拍摄激励基线。")
+                self.configure_tone_spectrum(analyzer, "DDS", driver, freq)
+                with self.output(card, "DDS"):
+                    self.program_rf(card, "DDS", [driver - 1], [tone(freq, amplitude)])
+                    apply(card.trigger)
+                    capture(f"串扰_CH{driver}_基线")
+                    for probe in probes:
+                        self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
+                        capture(f"串扰_CH{driver}_到_CH{probe}")
+        if step == 2:
+            return
 
         with self.output(card, "DDS"):
             self.program_rf(card, "DDS", RF_CHANNELS, [tone(freq, amplitude)])
             apply(card.trigger)
-            # 只关物理输出，四个频率通道继续播放原幅度单音。
+            # 只关物理输出，四个内部频率通道继续播放原幅度单音。
             apply(card.close, RF_CHANNELS)
-            capture_shutdown_round("01_正常幅度_物理关断")
+            for channel in channels:
+                self.ready(f"{label} 正常幅度物理关断：将频谱仪接到 CH{channel}。")
+                self.configure_tone_spectrum(analyzer, "DDS", channel, freq)
+                capture(f"01_正常幅度_物理关断_CH{channel}_{freq:g}MHz")
 
-            # SDK 需要先打开物理通道才能写入并触发零幅度序列。
-            self.program_rf(card, "DDS", RF_CHANNELS, [tone(freq, 0)])
-            apply(card.trigger)
-            apply(card.close, RF_CHANNELS)
-            capture_shutdown_round("02_零幅度_物理关断")
-
-            apply(card.open, RF_CHANNELS)
-            apply(card.trigger)
-            capture_shutdown_round("03_零幅度_物理开启")
-
-    def isolation(self, kind, folder, label, card, analyzer, freq, amplitude, *, channels=None):
+    def isolation(self, kind, folder, label, card, analyzer, freq, amplitude, *, channels=None, step=None):
         channels = self.rf_channels(kind, channels)
         profile_by_board = self.cfg["spectrum"].get("awg_isolation_profiles")
         profiles = profile_by_board[self.awg_report_board(card.name)] if profile_by_board else None
         crosstalk = profiles["crosstalk"] if profiles else "isolation"
         shutdown = profiles["shutdown"] if profiles else "isolation"
-        for driver, probes in self.cfg["isolation_probe_channels"][kind].items():
-            with self.output(card, kind):
-                self.ready(f"{label} CH{driver} → 频谱仪。先测驱动通道基线，只有该通道开启。")
-                self.program_rf(card, kind, [driver - 1], [awg_tone(freq, amplitude)])
-                apply(card.trigger)
-                baseline = self.narrow_spectrum(analyzer, freq, self.path(folder, f"串扰_CH{driver}_基线"), crosstalk)
-                for probe in probes:
-                    self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
-                    path = self.path(folder, f"串扰_CH{driver}_到_CH{probe}")
-                    self.narrow_spectrum(analyzer, freq, path, crosstalk, baseline_dbm=baseline)
+        if step != 1:
+            for driver, probes in self.cfg["isolation_probe_channels"][kind].items():
+                with self.output(card, kind):
+                    self.ready(f"{label} CH{driver} → 频谱仪。先测驱动通道基线，只有该通道开启。")
+                    self.program_rf(card, kind, [driver - 1], [awg_tone(freq, amplitude)])
+                    apply(card.trigger)
+                    baseline = self.narrow_spectrum(analyzer, freq, self.path(folder, f"串扰_CH{driver}_基线"), crosstalk)
+                    for probe in probes:
+                        self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
+                        path = self.path(folder, f"串扰_CH{driver}_到_CH{probe}")
+                        self.narrow_spectrum(analyzer, freq, path, crosstalk, baseline_dbm=baseline)
+        if step == 2:
+            return
+
+        wide_channels = self.cfg.get("awg_shutdown_wide_channels",
+                                     self.cfg.get("awg_zero_amplitude_off_channels", ()))
         for channel in channels:
             self.ready(f"{label} CH{channel} → 频谱仪。读取开启状态的基准功率，然后截图记录物理关断。")
-            profile = crosstalk if channel in self.cfg["awg_zero_amplitude_off_channels"] else shutdown
+            profile = crosstalk if channel in wide_channels else shutdown
             with self.output(card, kind):
                 self.program_rf(card, kind, [channel - 1], [awg_tone(freq, amplitude)])
                 apply(card.trigger)
                 baseline = self.narrow_spectrum(analyzer, freq, None, profile)
                 apply(card.close, [channel - 1])
-                self.narrow_spectrum(analyzer, freq, self.path(folder, f"CH{channel}_物理关断"), profile, baseline_dbm=baseline)
-                if kind == "AWG" and channel in self.cfg["awg_zero_amplitude_off_channels"]:
-                    # AWG SDK 只接受映射到已开启物理通道的参数，先下发零幅度再关断。
-                    self.program_rf(card, kind, [channel - 1], [awg_tone(freq, 0)])
-                    apply(card.trigger)
-                    apply(card.close, [channel - 1])
-                    self.narrow_spectrum(analyzer, freq, self.path(folder, f"CH{channel}_物理关断_零幅度"), profile, baseline_dbm=baseline)
+                self.narrow_spectrum(analyzer, freq, self.path(folder, f"CH{channel}_物理关断"), profile,
+                                     baseline_dbm=baseline)
 
     def multitone(self, folder, label, card, analyzer, channels):
         import numpy as np
