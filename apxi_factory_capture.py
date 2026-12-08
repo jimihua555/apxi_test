@@ -395,7 +395,7 @@ class FactoryTest:
         return profile_name, self.configure_report_spectrum(analyzer, profile_name)
 
     def single_tone_screenshot(self, analyzer, kind, channel, frequency_mhz, path, *, profile_name=None):
-        """普通扫频一次，按需保存频谱图，并读取基波和带内峰值。"""
+        """普通扫频一次，在仪器上标记峰值，并按需保存频谱图。"""
         import numpy as np
 
         cfg = self.cfg["spectrum"]
@@ -420,21 +420,21 @@ class FactoryTest:
                 and y[i] >= threshold_dbm]
         ranked = sorted(spur, key=lambda i: y[i], reverse=True)
         found = y[carrier] >= threshold_dbm and (not ranked or y[carrier] >= y[ranked[0]])
+        # 仪器标记按屏幕峰值排序。曲线计算仍使用底噪门限以上的有效峰。
+        marker_bins = []
+        for index in sorted(peaks, key=lambda index: y[index], reverse=True):
+            if y[index] <= floor:
+                break
+            peak_hz = x[index]
+            if peak_hz > guard_hz and all(abs(peak_hz - x[marked]) > guard_hz for marked in marker_bins):
+                marker_bins.append(index)
+                if len(marker_bins) == 4:
+                    break
+        analyzer.write("DISP:MTAB ON")
+        self.markers(analyzer, [x[index] for index in marker_bins])
         if path is not None:
             if not found:
                 path = path.with_name(f"{path.stem}_待复测.png")
-            # 仪器标记按屏幕峰值排序。曲线计算仍使用底噪门限以上的有效峰。
-            marker_bins = []
-            for index in sorted(peaks, key=lambda index: y[index], reverse=True):
-                if y[index] <= floor:
-                    break
-                peak_hz = x[index]
-                if peak_hz > guard_hz and all(abs(peak_hz - x[marked]) > guard_hz for marked in marker_bins):
-                    marker_bins.append(index)
-                    if len(marker_bins) == 4:
-                        break
-            analyzer.write("DISP:MTAB ON")
-            self.markers(analyzer, [x[index] for index in marker_bins])
             rs_screenshot(analyzer.inst, path)
         if not found:
             reason = f"{frequency_mhz:g} MHz 未确认载波"
