@@ -22,6 +22,15 @@ def load_local_settings():
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
+def merge_settings(defaults, overrides):
+    """合并本次配置，保留同组参数中本次未填写的字段。"""
+    settings = defaults.copy()
+    for name, value in overrides.items():
+        previous = settings.get(name)
+        settings[name] = {**previous, **value} if isinstance(previous, dict) and isinstance(value, dict) else value
+    return settings
+
+
 class MeasurementUnavailable(RuntimeError):
     """当前测点已有频谱诊断图，但缺少有效载波或 THD 读数。"""
 
@@ -110,6 +119,10 @@ class FactoryTest:
             if path not in sys.path:
                 sys.path.insert(0, path)
         self.root = Path(settings["screenshot_folder"]).expanduser().resolve()
+
+    def with_settings(self, **overrides):
+        """用当前单元的参数创建本次测试，供同一 Notebook 中各科目独立运行。"""
+        return type(self)(merge_settings(self.cfg, overrides))
 
     @contextmanager
     def bench(self, *instruments):
@@ -512,7 +525,7 @@ class FactoryTest:
         required = ("span_hz", "rbw_hz", "vbw_hz", "reference_dbm", "attenuation_db")
         profile = self.cfg["spectrum"][key]
         if any(profile[name] is None for name in required):
-            raise ValueError(f"Word 未给出全部扫频参数，请先在固定参数中填写 spectrum.{key}")
+            raise ValueError(f"Word 未给出全部扫频参数，请先在本测试单元填写频谱量程 spectrum.{key}")
 
     def rf_items(self, kind, item, folder, *, board_names=None, channels=None, single_tone=None):
         if item == "tone":
@@ -1045,7 +1058,7 @@ class FactoryTest:
     def scope_connections(self, name, channels):
         inputs = self.cfg["scope"]["inputs"][:len(channels)]
         if len(inputs) != len(channels) or len(set(inputs)) != len(inputs):
-            raise ValueError("示波器通道映射不足或重复，请核对“接线与保存”中的 scope.inputs")
+            raise ValueError("示波器通道映射不足或重复，请核对本测试单元中填写的通道")
         links = dict(zip(inputs, (f"{name} CH{ch}" for ch in channels)))
         return links, ", ".join(f"{dut} → 示波器 CH{sc}" for sc, dut in links.items())
 
@@ -1255,7 +1268,7 @@ class FactoryTest:
         with self.bench() as (apxi, _):
             adc, ldc = self.card(apxi, "adc"), self.card(apxi, "ldc")
             channels = list(mapping)
-            self.ready("按“接线与保存”中的 adc_to_ldc 完成 LDC → ADC 一一接线并连接共地。")
+            self.ready("按本测试单元的 adc_to_ldc 完成 LDC → ADC 一一接线并连接共地。")
             for range_v, input_v in cfg["range_and_input_v"]:
                 with self.output(ldc, "LDC"):
                     apply(adc.set_input_range, range_v)
