@@ -175,24 +175,45 @@ class FactoryTest:
             raise ValueError(f"找不到 {key} 板卡 {name}，请核对固定参数与板卡清单")
         return apxi.cards[name]
 
-    def rf_cards(self, apxi, kind, *, awg_card_name=None):
+    def rf_cards(self, apxi, kind, *, single_tone_card_name=None):
+        from zwdx_apxi.device import CARD_TYPES
+
         if kind == "DDS":
-            yield self.cfg["dds_label"], self.card(apxi, "dds")
-            return
-        sections = self.cfg["awg_sections"]
-        if awg_card_name is not None:
-            sections = {label: name for label, name in sections.items() if name == awg_card_name}
-            if not sections:
-                raise ValueError(f"AWG 板卡 {awg_card_name} 未在固定参数 awg_sections 中配置")
-        names = [name for name in sections.values() if name is not None]
-        if len(names) != len(set(names)) or not names:
-            raise ValueError("请为报告中的 AWG 分别配置板卡名称")
-        missing = set(names) - set(apxi.cards)
-        for label, name in sections.items():
-            if name in apxi.cards:
-                yield label, apxi.cards[name]
+            sections = {self.cfg["dds_label"]: self.cfg["cards"]["dds"]}
+        else:
+            sections = self.cfg["awg_sections"]
+        labels = {name: label for label, name in sections.items() if name is not None}
+
+        selected = self.cfg.get("rf_board_names", {}).get(kind)
+        if selected is None:
+            selected = single_tone_card_name
+        if selected is None:
+            selected = tuple(name for name in sections.values() if name is not None)
+        if isinstance(selected, str):
+            selected = (selected,)
+        if (not isinstance(selected, (list, tuple)) or not selected
+                or any(not isinstance(name, str) or not name for name in selected)
+                or len(set(selected)) != len(selected)):
+            raise ValueError(f"Shell2 的 rf_board_names[{kind!r}] 请填写板卡名或不重复的板卡名列表")
+
+        connected = {name: card for name, card in apxi.cards.items()
+                     if CARD_TYPES.get(card.card_type, ("",))[0] == kind.lower()}
+        missing = [name for name in selected if name not in connected]
         if missing:
-            raise ValueError(f"尚未测试的 AWG 板卡：{', '.join(sorted(missing))}。请核对固定参数中的 AWG 对应表")
+            raise ValueError(f"找不到已连接的 {kind} 板卡 {', '.join(missing)}，请核对 Shell4 板卡清单")
+
+        for name in selected:
+            yield labels.get(name, f"{kind}_{name}"), connected[name]
+
+    def rf_channels(self, kind):
+        channels = self.cfg["rf_channels"][kind]
+        if type(channels) is int:
+            channels = (channels,)
+        if (not isinstance(channels, (tuple, list)) or not channels
+                or any(type(channel) is not int or not 1 <= channel <= len(RF_CHANNELS) for channel in channels)
+                or len(set(channels)) != len(channels)):
+            raise ValueError(f"Shell2 的 rf_channels[{kind!r}] 请填写 1 至 4 的通道号或不重复的通道列表")
+        return channels
 
     def path(self, folder, name):
         directory = self.root / folder
@@ -372,8 +393,8 @@ class FactoryTest:
             raise MeasurementUnavailable(f"Word 未给出 {kind} CH{channel} {frequency_mhz:g} MHz 的有效频谱设置，请在固定参数中填写")
         return profile_name, self.configure_report_spectrum(analyzer, profile_name)
 
-    def single_tone_screenshot(self, analyzer, kind, channel, frequency_mhz, path, *,
-                               profile_name=None, measure_thd=True):
+    def single_tone_screenshot(self, analyzer, kind, channel, frequency_mhz, path, *, profile_name=None):
+        """普通扫频一次，按需保存频谱图，并读取基波和带内峰值。"""
         import numpy as np
 
         cfg = self.cfg["spectrum"]
@@ -390,7 +411,10 @@ class FactoryTest:
         carrier = candidates[np.argmax(y[candidates])]
         floor = float(np.median(y))
         threshold_dbm = floor + cfg["peak_above_floor_db"]
-        peaks = np.flatnonzero((y[1:-1] > y[:-2]) & (y[1:-1] >= y[2:])) + 1
+        # 扫频边界的有效峰也要纳入计算，例如 250 MHz 的二次谐波落在 500 MHz。
+        left = np.r_[-np.inf, y[:-1]]
+        right = np.r_[y[1:], -np.inf]
+        peaks = np.flatnonzero((y > left) & (y >= right))
         spur = [i for i in peaks if x[i] > guard_hz and abs(x[i] - x[carrier]) > guard_hz
                 and y[i] >= threshold_dbm]
         ranked = sorted(spur, key=lambda i: y[i], reverse=True)
@@ -413,46 +437,41 @@ class FactoryTest:
         if path is not None:
             powers = "  ".join(f"M{number}={y[i]:.2f} dBm" for number, i in enumerate(marker_bins, 1))
             print(f"{path.stem}  {powers}")
-        result = dict(set_hz=freq_hz, measured_hz=float(x[carrier]) if found else None,
-                    carrier_dbm=float(y[carrier]) if found else None,
-                    external_attenuation_db=cfg["external_attenuation_db"],
-                    carrier_dbm_with_external_attenuation_correction=(
-                        float(y[carrier] + cfg["external_attenuation_db"]) if found else None),
-                    sfdr_db=float(y[carrier] - y[ranked[0]]) if ranked else None,
-                    strongest_spur_dbm=float(y[ranked[0]]) if ranked else None,
-                    band_hz=[float(x[0]), float(x[-1])], report_profile=profile_name,
-                    rbw_hz=profile["rbw_hz"], vbw_hz=profile["vbw_hz"],
-                    word_sweep_s=profile.get("word_sweep_s", profile["sweep_s"]),
-                    sweep_s=float(analyzer.query("SWE:TIME?")), sweep_auto=profile["sweep_s"] is None,
-                    attenuation_db=attenuation_db, reference_dbm=reference_dbm,
-                    display_bottom_dbm=cfg.get("display_bottom_dbm", -100),
-                    trace_bin_hz=step_hz, median_trace_dbm=floor,
-                    carrier_detected=True)
-        if path is None or not measure_thd:
-            return result
-        try:
-            analyzer.SetCenterFreq(freq_hz)
-            analyzer.SetSpan(0)
-            analyzer.SetRefLevel(reference_dbm)
-            analyzer.SetAtten(attenuation_db)
-            check_scpi(analyzer.query)
-        except RuntimeError as error:
-            raise MeasurementUnavailable(f"{frequency_mhz:g} MHz 无法配置谐波测量：{error}") from error
-        try:
-            # FPL1026 驱动在 HarmonicDistortion 内开启谐波模式。
-            harmonics = analyzer.HarmonicDistortion(cfg["harmonics"], auto_config=False)
-            check_scpi(analyzer.query)
-            if (not harmonics["thd"] or not np.isfinite(harmonics["thd"]).all()
-                    or max(map(abs, harmonics["thd"])) >= 1e20
-                    or len(harmonics["harmonics"]) < 2 or not np.isfinite(harmonics["harmonics"]).all()):
-                raise MeasurementUnavailable(f"{frequency_mhz:g} MHz 没有有效 THD 读数")
-            result.update(harmonic_count=cfg["harmonics"], thd_pct=harmonics["thd"][0],
-                          thd_db=harmonics["thd"][1] if len(harmonics["thd"]) > 1 else None,
-                          harmonics_instrument_values=harmonics["harmonics"])
-            return result
-        finally:
-            analyzer.write("CALC:MARK:FUNC:HARM OFF")
-            check_scpi(analyzer.query)
+        # 用设定频率计算整数倍，避免将迹线频点的分辨率误差随谐波次数放大。
+        start_hz = profile["start_hz"]
+        stop_hz = start_hz + profile["span_hz"]
+        peak_tolerance_hz = max(1.01 * step_hz, 3 * profile["rbw_hz"])
+        strongest_harmonic_dbm = strongest_non_harmonic_dbm = None
+        for index in ranked:
+            peak_hz = x[index]
+            harmonic_order = round(peak_hz / freq_hz)
+            harmonic_hz = harmonic_order * freq_hz
+            if (harmonic_order >= 2 and start_hz <= harmonic_hz <= stop_hz
+                    and abs(peak_hz - harmonic_hz) <= peak_tolerance_hz):
+                if strongest_harmonic_dbm is None:
+                    strongest_harmonic_dbm = float(y[index])
+            elif strongest_non_harmonic_dbm is None:
+                strongest_non_harmonic_dbm = float(y[index])
+
+        carrier_dbm = float(y[carrier])
+        return dict(
+            set_hz=freq_hz, measured_hz=float(x[carrier]), carrier_dbm=carrier_dbm,
+            external_attenuation_db=cfg["external_attenuation_db"],
+            carrier_dbm_with_external_attenuation_correction=carrier_dbm + cfg["external_attenuation_db"],
+            sfdr_db=float(carrier_dbm - y[ranked[0]]) if ranked else None,
+            strongest_spur_dbm=float(y[ranked[0]]) if ranked else None,
+            strongest_harmonic_dbm=strongest_harmonic_dbm,
+            strongest_non_harmonic_dbm=strongest_non_harmonic_dbm,
+            carrier_to_harmonic_db=None if strongest_harmonic_dbm is None else carrier_dbm - strongest_harmonic_dbm,
+            carrier_to_spur_db=None if strongest_non_harmonic_dbm is None else carrier_dbm - strongest_non_harmonic_dbm,
+            band_hz=[float(x[0]), float(x[-1])], report_profile=profile_name,
+            rbw_hz=profile["rbw_hz"], vbw_hz=profile["vbw_hz"],
+            word_sweep_s=profile.get("word_sweep_s", profile["sweep_s"]),
+            sweep_s=float(analyzer.query("SWE:TIME?")), sweep_auto=profile["sweep_s"] is None,
+            attenuation_db=attenuation_db, reference_dbm=reference_dbm,
+            display_bottom_dbm=cfg.get("display_bottom_dbm", -100),
+            trace_bin_hz=step_hz, median_trace_dbm=floor, carrier_detected=True,
+        )
 
     def narrow_spectrum(self, analyzer, frequency_mhz, path, settings_key, **context):
         import numpy as np
@@ -490,25 +509,27 @@ class FactoryTest:
 
     def rf_items(self, kind, item, folder):
         single_tone = self.cfg.get("single_tone", {}).get(kind) if item == "tone" else None
+        if type(single_tone) in (int, float):
+            single_tone = {"frequency_mhz": single_tone}
         if single_tone is not None and not isinstance(single_tone, dict):
-            raise ValueError(f"Shell2 的 single_tone[{kind!r}] 请填写 None 或包含 frequency_mhz 的字典")
-        awg_card_name = single_tone.get("card_name") if kind == "AWG" and single_tone is not None else None
+            raise ValueError(f"Shell2 的 single_tone[{kind!r}] 请填写 None、MHz 数值或单点设置字典")
+        single_tone_card_name = single_tone.get("card_name") if single_tone is not None else None
         if item == "isolation" and kind == "AWG" and not self.cfg["spectrum"].get("awg_isolation_profiles"):
             self.require_spectrum_settings("isolation")
         unavailable = []
         with self.bench("phase" if item == "phase" else "fpl") as (apxi, instruments):
-            for label, card in self.rf_cards(apxi, kind, awg_card_name=awg_card_name):
+            for label, card in self.rf_cards(apxi, kind, single_tone_card_name=single_tone_card_name):
                 try:
-                    self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments)
+                    self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments, single_tone)
                 except MeasurementUnavailable as error:
                     unavailable.append(str(error))
         if unavailable:
             raise MeasurementUnavailable("\n".join(unavailable))
 
-    def _rf_card_items(self, kind, item, folder, label, card, instruments):
+    def _rf_card_items(self, kind, item, folder, label, card, instruments, single_tone):
         amplitude = self.cfg["rf_amplitude"]
         frequency_mhz = self.cfg["rf_reference_mhz"]
-        channels = self.cfg["rf_channels"][kind]
+        channels = self.rf_channels(kind)
         if item == "isolation" and kind == "DDS":
             self.dds_isolation(folder, label, card, instruments["fpl"], frequency_mhz, amplitude)
             return
@@ -521,7 +542,7 @@ class FactoryTest:
         unavailable = []
         for channel in channels:
             receiver = "相噪仪 RF 输入" if item == "phase" else "频谱仪输入"
-            self.ready(f"{label} CH{channel} → {receiver}，核对终端和衰减。")
+            self.ready(f"{label}（{card.name}）CH{channel} → {receiver}，核对终端和衰减。")
             if item == "phase":
                 with self.output(card, kind):
                     params = awg_tone(frequency_mhz, amplitude) if kind == "AWG" else tone(frequency_mhz, amplitude)
@@ -531,16 +552,16 @@ class FactoryTest:
                         path = self.path(folder, f"CH{channel}_RBW{ratio:g}pct_CORR{corr}")
                         self.noise_screenshot(instruments["phase"], path, ratio, corr, carrier_hz=frequency_mhz * 1e6)
             else:
-                unavailable.extend(self.tone_channel(kind, folder, label, card, instruments["fpl"], channel, amplitude))
+                unavailable.extend(self.tone_channel(
+                    kind, folder, label, card, instruments["fpl"], channel, amplitude, single_tone))
         if unavailable:
             raise MeasurementUnavailable("以下测点需要复测：\n" + "\n".join(unavailable))
 
-    def tone_channel(self, kind, folder, label, card, analyzer, channel, amplitude):
-        single_tone = self.cfg.get("single_tone", {}).get(kind)
+    def tone_channel(self, kind, folder, label, card, analyzer, channel, amplitude, single_tone):
         single_tone_profile = None
         if single_tone is None:
             shot_frequencies = self.cfg["rf_frequencies_mhz"]
-            sweep_frequencies = self.cfg.get("dds_sweep_frequencies_mhz", ()) if kind == "DDS" else ()
+            sweep_frequencies = self.cfg.get("rf_sweep_frequencies_mhz", self.cfg.get("dds_sweep_frequencies_mhz", ()))
         else:
             frequency_mhz = single_tone.get("frequency_mhz")
             if (isinstance(frequency_mhz, bool) or not isinstance(frequency_mhz, (int, float))
@@ -561,11 +582,12 @@ class FactoryTest:
             sweep_frequencies = ()
         frequencies = sorted(set(shot_frequencies).union(sweep_frequencies)) if sweep_frequencies else shot_frequencies
         unavailable = []
-        power_points = []
+        measurements = {}
         # DDS 连续改频。AWG 每点重新装载序列，避免沿用上一点的输出。
         with self.output(card, kind) if kind == "DDS" else nullcontext():
             for frequency_mhz in frequencies:
                 take_screenshot = frequency_mhz in shot_frequencies
+                # 其他扫频点沿用已有的 10 MHz 或 50 MHz Word 量程。
                 profile_frequency = frequency_mhz if take_screenshot else (10 if frequency_mhz <= 40 else 50)
                 profile_name = single_tone_profile or self.tone_profile_name(
                     kind, channel, profile_frequency, card_name=card.name)
@@ -581,39 +603,69 @@ class FactoryTest:
                         if kind == "AWG":
                             sleep(self.cfg.get("awg_settle_s", 1))
                         result = self.single_tone_screenshot(
-                            analyzer, kind, channel, frequency_mhz, path, profile_name=profile_name,
-                            measure_thd=single_tone is None)
+                            analyzer, kind, channel, frequency_mhz, path, profile_name=profile_name)
                 except MeasurementUnavailable as error:
                     unavailable.append(f"{label} CH{channel} {error}")
                     continue
                 if frequency_mhz in sweep_frequencies:
-                    power_points.append((result["measured_hz"] / 1e6, result["carrier_dbm_with_external_attenuation_correction"]))
-        if power_points:
-            path = self.path(folder, f"CH{channel}_扫频图")
-            self.dds_power_plot(path, power_points, len(sweep_frequencies))
+                    measurements[frequency_mhz] = result
+        if measurements:
+            self.rf_sweep_plots(folder, channel, sweep_frequencies, measurements)
         return unavailable
 
-    @staticmethod
-    def dds_power_plot(path, measurements, expected_points):
+    def rf_sweep_plots(self, folder, channel, sweep_frequencies, measurements):
+        """每通道保存基波散点图和最大带内谐波、杂散的功率差图。"""
         from matplotlib import pyplot as plt
 
-        frequencies, powers = zip(*measurements)
-        fig, ax = plt.subplots(figsize=(10, 6), layout="constrained")
-        try:
-            ax.scatter(frequencies, powers, color="#4472c4")
-            ax.set(xlim=(0, 450), xlabel="Measured carrier frequency (MHz)", ylabel="Carrier power (dBm)",
-                   title=f"DDS carrier power vs. frequency ({len(measurements)}/{expected_points} points)")
-            ax.grid(alpha=0.35)
-            ax.set_axisbelow(True)
-            ax.set_xticks(range(0, 451, 50))
-            for label, value in (("Max", max(powers)), ("Min", min(powers))):
-                index = powers.index(value)
-                frequency = frequencies[index]
-                ax.annotate(f"{label} {value:.2f} dBm at {frequency:g} MHz", (frequency, value),
-                            xytext=(0, 12 if label == "Max" else -18), textcoords="offset points", ha="center")
-            fig.savefig(path, dpi=150)
-        finally:
-            plt.close(fig)
+        frequencies = [point["measured_hz"] / 1e6 for point in measurements.values()]
+        powers = [point["carrier_dbm_with_external_attenuation_correction"] for point in measurements.values()]
+        frequency_limit = (max(sweep_frequencies) // 50 + 1) * 50
+        font_settings = {"font.sans-serif": ["Microsoft YaHei", "Noto Sans CJK SC", "DejaVu Sans"],
+                         "axes.unicode_minus": False}
+        with plt.rc_context(font_settings):
+            figure, axes = plt.subplots(figsize=(10, 6), layout="constrained")
+            try:
+                axes.scatter(frequencies, powers, color="#4472c4", s=28)
+                for point_index, marker, description in (
+                    (powers.index(max(powers)), "o", "最高"),
+                    (powers.index(min(powers)), "s", "最低"),
+                ):
+                    axes.scatter(frequencies[point_index], powers[point_index], s=94, marker=marker,
+                                 edgecolors="#4472c4", facecolors="none",
+                                 label=f"{description} {powers[point_index]:.2f} dBm（{frequencies[point_index]:g} MHz）")
+                axes.set(title=f"CH{channel} 实际输出频率与基波功率",
+                         xlabel="实测基波频率 (MHz)", ylabel="功率 (dBm)",
+                         xlim=(0, frequency_limit), xticks=range(0, frequency_limit + 1, 50))
+                lower_limit_dbm = min(0, min(powers) - 1)
+                upper_padding_db = max(0.5, 0.05 * (max(powers) - lower_limit_dbm))
+                axes.set_ylim(lower_limit_dbm, max(powers) + upper_padding_db)
+                axes.set_axisbelow(True)
+                axes.grid(alpha=0.35)
+                axes.legend(loc="lower center", bbox_to_anchor=(0.5, -0.22), ncols=2, frameon=False)
+                figure.savefig(self.path(folder, f"CH{channel}_扫频图"), dpi=150)
+            finally:
+                plt.close(figure)
+
+            figure, axes = plt.subplots(figsize=(10, 6), layout="constrained")
+            try:
+                for result_key, description, color, marker in (
+                    ("carrier_to_harmonic_db", "基波减最大谐波", "#4472c4", "o"),
+                    ("carrier_to_spur_db", "基波减最大非谐波杂散", "#bf6333", "s"),
+                ):
+                    # 未覆盖或未检出的峰用空值表示，折线在这些频点断开。
+                    differences = [measurements.get(frequency_mhz, {}).get(result_key)
+                                   for frequency_mhz in sweep_frequencies]
+                    axes.plot(sweep_frequencies, differences, label=description, color=color, marker=marker,
+                              markersize=4, linewidth=1.2)
+                axes.set(title=f"CH{channel} 基波与带内谐波、杂散的功率差",
+                         xlabel="设定输出频率 (MHz)", ylabel="功率差 (dB)",
+                         xlim=(0, frequency_limit), xticks=range(0, frequency_limit + 1, 50))
+                axes.set_axisbelow(True)
+                axes.grid(alpha=0.35)
+                axes.legend(loc="lower center", bbox_to_anchor=(0.5, -0.22), ncols=2, frameon=False)
+                figure.savefig(self.path(folder, f"CH{channel}_谐波与杂散功率差"), dpi=150)
+            finally:
+                plt.close(figure)
 
     def dds_isolation(self, folder, label, card, analyzer, freq, amplitude):
         def capture(name):
@@ -633,7 +685,7 @@ class FactoryTest:
                     capture(f"串扰_CH{driver}_到_CH{probe}")
 
         def capture_shutdown_round(stage):
-            for channel in self.cfg["rf_channels"]["DDS"]:
+            for channel in self.rf_channels("DDS"):
                 self.ready(f"{label} {stage}：将频谱仪接到 CH{channel}。")
                 self.configure_tone_spectrum(analyzer, "DDS", channel, freq)
                 capture(f"{stage}_CH{channel}_{freq:g}MHz")
@@ -670,7 +722,7 @@ class FactoryTest:
                     self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
                     path = self.path(folder, f"串扰_CH{driver}_到_CH{probe}")
                     self.narrow_spectrum(analyzer, freq, path, crosstalk, baseline_dbm=baseline)
-        for channel in self.cfg["rf_channels"][kind]:
+        for channel in self.rf_channels(kind):
             self.ready(f"{label} CH{channel} → 频谱仪。读取开启状态的基准功率，然后截图记录物理关断。")
             profile = crosstalk if channel in self.cfg["awg_zero_amplitude_off_channels"] else shutdown
             with self.output(card, kind):
@@ -731,30 +783,31 @@ class FactoryTest:
     def dds_attenuation(self, folder):
         self.require_spectrum_settings("power_attenuation")
         with self.bench("fpl") as (apxi, instruments):
-            card = self.card(apxi, "dds")
-            analyzer = instruments["fpl"]
-            channel = self.cfg["dds_atten_channel"]
-            freq = self.cfg["rf_reference_mhz"]
-            self.ready(f"DDS CH{channel} → 频谱仪。")
-            saved = card.get_initialization()
-            if saved is None or len(saved.idelay) != 4 or len(saved.atten) != 4:
-                raise RuntimeError("无法读取 DDS 原衰减和延时")
-            with self.output(card, "DDS"):
-                self.program_rf(card, "DDS", [channel - 1], [tone(freq, self.cfg["rf_amplitude"])])
-                apply(card.trigger)
-                baseline = None
-                try:
-                    for attenuation in self.cfg["dds_attenuation_db"]:
-                        values = list(saved.atten)
-                        values[channel - 1] = attenuation
-                        apply(card.set_initialization, saved.idelay, values, save=False)
-                        path = self.path(folder, f"CH{channel}_{attenuation:g}dB")
-                        power = self.narrow_spectrum(analyzer, freq, path, "power_attenuation",
-                                                     output_attenuation_db=attenuation, baseline_dbm=baseline)
-                        if attenuation == 0:
-                            baseline = power
-                finally:
-                    apply(card.set_initialization, saved.idelay, saved.atten, save=False)
+            for label, card in self.rf_cards(apxi, "DDS"):
+                card_folder = folder if card.name == self.cfg["cards"]["dds"] else f"{folder}/{label}"
+                analyzer = instruments["fpl"]
+                channel = self.cfg["dds_atten_channel"]
+                freq = self.cfg["rf_reference_mhz"]
+                self.ready(f"{label}（{card.name}）CH{channel} → 频谱仪。")
+                saved = card.get_initialization()
+                if saved is None or len(saved.idelay) != 4 or len(saved.atten) != 4:
+                    raise RuntimeError("无法读取 DDS 原衰减和延时")
+                with self.output(card, "DDS"):
+                    self.program_rf(card, "DDS", [channel - 1], [tone(freq, self.cfg["rf_amplitude"])])
+                    apply(card.trigger)
+                    baseline = None
+                    try:
+                        for attenuation in self.cfg["dds_attenuation_db"]:
+                            values = list(saved.atten)
+                            values[channel - 1] = attenuation
+                            apply(card.set_initialization, saved.idelay, values, save=False)
+                            path = self.path(card_folder, f"CH{channel}_{attenuation:g}dB")
+                            power = self.narrow_spectrum(analyzer, freq, path, "power_attenuation",
+                                                         output_attenuation_db=attenuation, baseline_dbm=baseline)
+                            if attenuation == 0:
+                                baseline = power
+                    finally:
+                        apply(card.set_initialization, saved.idelay, saved.atten, save=False)
 
     def noise_screenshot(self, analyzer, path, rbw_pct, corr, carrier_hz=None):
         # 相噪应用的载波是 :SENS:FREQ:CARR（FSWP-26 fw3.02 实测），:FREQ:CENT 在该应用返回 -200。
@@ -887,33 +940,35 @@ class FactoryTest:
         import numpy as np
 
         with self.bench("scope") as (apxi, instruments):
-            card, scope = self.card(apxi, "dds"), instruments["scope"]
-            channel = self.cfg["dds_pulse_channel"]
-            source = self.cfg["scope"]["inputs"][0]
-            cfg = self.cfg["dds_pulses"]
-            self.ready(f"DDS CH{channel} → 示波器 CH{source}，50 Ω 终端。")
-            self.configure_scope(scope, {source: f"DDS CH{channel}"}, cfg["scope_s_div"], cfg["scope_v_div"], 50)
-            with self.output(card, "DDS"):
-                selected = [channel - 1]
-                amplitude = self.cfg["rf_amplitude"]
-                params = [tone(f, amplitude, duration, phase_deg=10) for f, duration in cfg["segments_mhz_us"]]
-                if mixed:
-                    timer = self.card(apxi, "timer")
-                    samples = cfg["wave_samples"]
-                    n = np.arange(samples)
-                    wave = (cfg["wave_amplitude"] * np.exp(-0.5 * ((n - samples / 2) / (samples / 10)) ** 2)
-                            * np.sin(2 * np.pi * cfg["wave_frequency_mhz"] * 1e6 * n / cfg["sample_rate_hz"]))
-                    apply(card.open, selected)
-                    apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples)
-                    params.insert(1, dict(type=0xFF, wave_start_point=0, wave_end_point=samples,
-                                          start_amp=cfg["wave_amplitude"], end_amp=cfg["wave_amplitude"],
-                                          duration_time=samples / cfg["sample_rate_hz"] * 1e6))
-                self.program_rf(card, "DDS", selected, params)
-                fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
-                self.scope_single(scope, f"CH{source}", cfg["trigger_v"], fire)
-                name = "DDS1_AWG1_DDS2" if mixed else "100MHz_100ns_200MHz_200ns"
-                path = self.path(folder, f"CH{channel}_{name}")
-                self.scope_screenshot(scope, path)
+            scope = instruments["scope"]
+            for label, card in self.rf_cards(apxi, "DDS"):
+                card_folder = folder if card.name == self.cfg["cards"]["dds"] else f"{folder}/{label}"
+                channel = self.cfg["dds_pulse_channel"]
+                source = self.cfg["scope"]["inputs"][0]
+                cfg = self.cfg["dds_pulses"]
+                self.ready(f"{label}（{card.name}）CH{channel} → 示波器 CH{source}，50 Ω 终端。")
+                self.configure_scope(scope, {source: f"DDS CH{channel}"}, cfg["scope_s_div"], cfg["scope_v_div"], 50)
+                with self.output(card, "DDS"):
+                    selected = [channel - 1]
+                    amplitude = self.cfg["rf_amplitude"]
+                    params = [tone(f, amplitude, duration, phase_deg=10) for f, duration in cfg["segments_mhz_us"]]
+                    if mixed:
+                        timer = self.card(apxi, "timer")
+                        samples = cfg["wave_samples"]
+                        n = np.arange(samples)
+                        wave = (cfg["wave_amplitude"] * np.exp(-0.5 * ((n - samples / 2) / (samples / 10)) ** 2)
+                                * np.sin(2 * np.pi * cfg["wave_frequency_mhz"] * 1e6 * n / cfg["sample_rate_hz"]))
+                        apply(card.open, selected)
+                        apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples)
+                        params.insert(1, dict(type=0xFF, wave_start_point=0, wave_end_point=samples,
+                                              start_amp=cfg["wave_amplitude"], end_amp=cfg["wave_amplitude"],
+                                              duration_time=samples / cfg["sample_rate_hz"] * 1e6))
+                    self.program_rf(card, "DDS", selected, params)
+                    fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
+                    self.scope_single(scope, f"CH{source}", cfg["trigger_v"], fire)
+                    name = "DDS1_AWG1_DDS2" if mixed else "100MHz_100ns_200MHz_200ns"
+                    path = self.path(card_folder, f"CH{channel}_{name}")
+                    self.scope_screenshot(scope, path)
 
     @staticmethod
     def program_ldc(card, channels, segments):
