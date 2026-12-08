@@ -5,6 +5,7 @@ import re
 import sys
 import warnings
 from contextlib import ExitStack, contextmanager, nullcontext
+from itertools import count
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
@@ -73,9 +74,30 @@ def write_png(path, data, *, print_path=False):
         if image.format != "PNG":
             raise ValueError(f"仪器返回了 {image.format}，预期 PNG")
         image.verify()
-    path.write_bytes(data)
-    if print_path:
-        print(path)
+    candidate = path
+    for number in count(2):
+        try:
+            output = candidate.open("xb")
+        except FileExistsError:
+            candidate = path.with_name(f"{path.stem}_{number:02d}{path.suffix}")
+            continue
+        try:
+            with output:
+                output.write(data)
+        except BaseException:
+            candidate.unlink(missing_ok=True)
+            raise
+        if print_path:
+            print(candidate)
+        return candidate
+
+
+def save_figure_png(figure, path):
+    from io import BytesIO
+
+    with BytesIO() as data:
+        figure.savefig(data, format="png", dpi=150)
+        return write_png(path, data.getvalue())
 
 
 def check_scpi(query):
@@ -95,7 +117,7 @@ def rs_screenshot(inst, path, *, print_path=False):
             raise RuntimeError("硬拷贝未完成")
         check_scpi(inst.query)
         data = inst.query_binary_values(f'MMEM:DATA? "{filename}"', datatype="B", container=bytes)
-        write_png(path, data, print_path=print_path)
+        return write_png(path, data, print_path=print_path)
     finally:
         inst.write(f'MMEM:DEL "{filename}"')
 
@@ -499,7 +521,7 @@ class FactoryTest:
         if path is not None:
             if not found:
                 path = path.with_name(f"{path.stem}_待复测.png")
-            rs_screenshot(analyzer.inst, path)
+            path = rs_screenshot(analyzer.inst, path)
         if not found:
             reason = f"{frequency_mhz:g} MHz 未确认载波"
             if ranked:
@@ -566,7 +588,7 @@ class FactoryTest:
         result = float(y[peak])
         if path is not None:
             self.markers(analyzer, [x[peak]])
-            rs_screenshot(analyzer.inst, path)
+            path = rs_screenshot(analyzer.inst, path)
             baseline = context.get("baseline_dbm")
             self.record(path, peak_hz=float(x[peak]), peak_dbm=result,
                         reduction_from_baseline_db=None if baseline is None else baseline - result)
@@ -742,7 +764,7 @@ class FactoryTest:
                 axes.set_axisbelow(True)
                 axes.grid(alpha=0.35)
                 axes.legend(loc="lower center", bbox_to_anchor=(0.5, -0.22), ncols=2, frameon=False)
-                figure.savefig(self.path(folder, f"CH{channel}_扫频图"), dpi=150)
+                save_figure_png(figure, self.path(folder, f"CH{channel}_扫频图"))
             finally:
                 plt.close(figure)
 
@@ -766,7 +788,7 @@ class FactoryTest:
                 axes.set_axisbelow(True)
                 axes.grid(alpha=0.35)
                 axes.legend(loc="lower center", bbox_to_anchor=(0.5, -0.22), ncols=2, frameon=False)
-                figure.savefig(self.path(folder, f"CH{channel}_谐波与杂散功率差"), dpi=150)
+                save_figure_png(figure, self.path(folder, f"CH{channel}_谐波与杂散功率差"))
             finally:
                 plt.close(figure)
 
@@ -886,7 +908,7 @@ class FactoryTest:
                     if np.any(outside):
                         markers.append(x[outside][np.argmax(y[outside])])
                     self.markers(analyzer, markers)
-                    rs_screenshot(analyzer.inst, path)
+                    path = rs_screenshot(analyzer.inst, path)
                     self.record(path, out_of_tone_band_peak_dbm=float(y[outside].max()) if np.any(outside) else None,
                                 median_floor_dbm=float(np.median(y[outside])) if np.any(outside) else None,
                                 floor_target_dbm=cfg["floor_target_dbm"])
@@ -1003,7 +1025,7 @@ class FactoryTest:
 
     def scope_screenshot(self, scope, path):
         self.check_scope(scope)
-        write_png(path, scope.save_screenshot())
+        return write_png(path, scope.save_screenshot())
 
     def scope_single(self, scope, source, threshold_v, fire):
         from mdo34_wrapper import TriggerMode
@@ -1203,7 +1225,7 @@ class FactoryTest:
                         self.scope_continuous(scope)
                         _, values = self.scope_waveform(scope, f"CH{source}")
                         path = self.path(folder, f"CH{channel}_{voltage:+g}V")
-                        self.scope_screenshot(scope, path)
+                        path = self.scope_screenshot(scope, path)
                         self.record(path, set_v=voltage, measured_v=float(np.mean(values)))
 
     def scope_connections(self, name, channels):
@@ -1257,7 +1279,7 @@ class FactoryTest:
                 ax.set(title=f"LDC CH{channel} / 3458A / {cfg['nplc']:g} PLC / Vpp {vpp_v * 1e6:.3f} uV",
                        xlabel="Reading number", ylabel="Voltage relative to mean (uV)")
                 ax.grid(alpha=0.3)
-                fig.savefig(path, dpi=150)
+                path = save_figure_png(fig, path)
             finally:
                 plt.close(fig)
             self.record(path, vpp_v=vpp_v)
@@ -1308,7 +1330,7 @@ class FactoryTest:
                         self.scope_single(scope, f"CH{trigger_input}", scope_trigger_v,
                                           lambda: self.fire_timer(timer, card, monitor_slot))
                         path = self.path(folder, f"{voltage_label}{termination:g}ohm_第{attempt:02d}次")
-                        self.scope_screenshot(scope, path)
+                        path = self.scope_screenshot(scope, path)
                         edges = {}
                         for index, label in links.items():
                             time_s, voltage_v = self.scope_waveform(scope, f"CH{index}")
@@ -1358,7 +1380,7 @@ class FactoryTest:
             fig.text(0.06, 0.72, "TTL isolation ground resistance", fontsize=18)
             fig.text(0.06, 0.45, f"3458A reading: {indication}", fontsize=14)
             fig.text(0.06, 0.18, cfg["test_points"], fontsize=11, fontfamily=cfg["plot_font"])
-            fig.savefig(path, dpi=150)
+            path = save_figure_png(fig, path)
         finally:
             plt.close(fig)
         self.record(path, indication=indication)
@@ -1398,14 +1420,14 @@ class FactoryTest:
                                 self.scope_single(scope, f"CH{source}", threshold_v, fire)
                                 _, values = self.scope_waveform(scope, f"CH{source}")
                                 path = self.path(folder, f"CH{channel}_{voltage:g}V")
-                                self.scope_screenshot(scope, path)
+                                path = self.scope_screenshot(scope, path)
                                 self.record(path, high_v=float(np.percentile(values, 95)))
                                 if voltage == cfg["voltages_v"][-1] and "low_scope_s_div" in cfg:
                                     scope.horizontal.scale = cfg["low_scope_s_div"]
                                     self.scope_single(scope, f"CH{source}", cfg.get("low_trigger_v", threshold_v), fire)
                                     _, values = self.scope_waveform(scope, f"CH{source}")
                                     path = self.path(folder, f"CH{channel}_0V低电平")
-                                    self.scope_screenshot(scope, path)
+                                    path = self.scope_screenshot(scope, path)
                                     self.record(path, low_v=float(np.percentile(values, 5)), max_low_v=cfg["max_low_v"])
                                 continue
 
@@ -1417,8 +1439,8 @@ class FactoryTest:
                                 periods.extend(np.diff(edges))
                             if not periods or (test == "jitter" and len(periods) < 2):
                                 raise RuntimeError("未采到完整 TTL 周期")
-                            path = self.path(folder, f"CH{channel}_{voltage:g}V_{width_ns:g}ns")
-                            self.scope_screenshot(scope, path)
+                            name = f"CH{channel}_{voltage:g}V_{width_ns:g}ns"
+                            path = self.scope_screenshot(scope, self.path(folder, name))
                             if test == "pulse":
                                 self.record(path, pulses=len(edges), period_mean_ns=float(np.mean(periods) * 1e9))
                                 if len(edges) != cfg["pulses"]:
@@ -1427,7 +1449,7 @@ class FactoryTest:
                                 if detail_s_div is not None:
                                     scope.horizontal.scale = detail_s_div
                                     self.scope_single(scope, f"CH{source}", threshold_v, fire)
-                                    detail_path = self.path(folder, f"{path.stem}_脉冲局部")
+                                    detail_path = self.path(folder, f"{name}_脉冲局部")
                                     self.scope_screenshot(scope, detail_path)
                             else:
                                 self.record(path, period_jitter_rms_ps=float(np.std(periods, ddof=1) * 1e12),
@@ -1461,7 +1483,7 @@ class FactoryTest:
                     rows = [[f"CH{ch}: {voltage:.6f} V" for ch, voltage in zip(channels[i:i+8], readings[i:i+8])]
                             for i in range(0, len(channels), 8)]
                     table.table(cellText=[row + [""] * (8 - len(row)) for row in rows], loc="center")
-                    fig.savefig(path, dpi=150)
+                    path = save_figure_png(fig, path)
                 finally:
                     plt.close(fig)
                 error_mv = (np.asarray(readings) - input_v) * 1e3
@@ -1559,7 +1581,7 @@ class FactoryTest:
                 ax.set_title("16-bit Grayscale Image")
                 ax.set_axis_off()
                 fig.colorbar(frame_display, ax=ax, label="Pixel value")
-                fig.savefig(path, dpi=150)
+                path = save_figure_png(fig, path)
             finally:
                 plt.close(fig)
             self.record(path, acquired_frame=frame, minimum=int(image.min()), maximum=int(image.max()))
@@ -1605,7 +1627,7 @@ class FactoryTest:
                 if not abs(measured_hz - nominal_hz) <= search_hz:
                     raise RuntimeError(f"Timer 计数器读数越界：{measured_hz}")
                 path = self.path(folder, f"Timer_CH{cfg['clock_out']}_输出频率")
-                rs_screenshot(analyzer.inst, path)
+                path = rs_screenshot(analyzer.inst, path)
                 reference_hz = cfg["measured_reference_hz"]
                 self.record(path, measured_hz=measured_hz, nominal_hz=nominal_hz, measured_reference_hz=reference_hz,
                             error_to_nominal_ppm=(measured_hz / nominal_hz - 1) * 1e6,
@@ -1622,11 +1644,11 @@ class FactoryTest:
                                  cfg["clock_scope_s_div"], cfg["scope_v_div"], cfg["scope_termination_ohm"])
             scope.trigger.set_edge(source=f"CH{second}", level=cfg["reference_edge_v"])
             for shot in range(1, cfg["shots"] + 1):
+                path = self.path(folder, f"Timer_CH{cfg['clock_out']}_与外参考_第{shot:02d}次")
                 if "validation_scope_s_div" in cfg:
                     scope.horizontal.scale = cfg["clock_scope_s_div"]
                     self.scope_continuous(scope)
-                    path = self.path(folder, f"Timer_CH{cfg['clock_out']}_与外参考_第{shot:02d}次")
-                    self.scope_screenshot(scope, path)
+                    path = self.scope_screenshot(scope, path)
                     scope.horizontal.scale = cfg["validation_scope_s_div"]
                 self.scope_continuous(scope)
                 signals = [self.scope_waveform(scope, f"CH{ch}") for ch in (first, second)]
@@ -1646,9 +1668,8 @@ class FactoryTest:
                 slips = int(np.count_nonzero(np.diff(nearest) != 1))
                 ref_anomalies = int(np.count_nonzero(abs(np.diff(reference_edges) - period) > period / 2))
                 out_anomalies = int(np.count_nonzero(abs(np.diff(output_edges) - period) > period / 2))
-                path = self.path(folder, f"Timer_CH{cfg['clock_out']}_与外参考_第{shot:02d}次")
                 if "validation_scope_s_div" not in cfg:
-                    self.scope_screenshot(scope, path)
+                    path = self.scope_screenshot(scope, path)
                 self.record(path, matched_output_edges=len(output_edges), capture_window_s=float(stop - start),
                             phase_peak_to_peak_s=float(np.ptp(phase_s)), candidate_cycle_slips=slips,
                             reference_period_anomalies=ref_anomalies, output_period_anomalies=out_anomalies)
