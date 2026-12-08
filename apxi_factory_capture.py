@@ -115,6 +115,9 @@ class FactoryTest:
                                     category=RuntimeWarning, module=r"^zwdx_apxi\.client$")
             warnings.filterwarnings("ignore", message=AWG_CLOSED_OUTPUT_WARNING,
                                     category=RuntimeWarning, module=r"^zwdx_apxi\.client$")
+            if instruments and all(self.cfg["visa_addresses"][name].upper().startswith("TCPIP") for name in instruments):
+                warnings.filterwarnings("ignore", message=r"^GPIB library not found\.",
+                                        category=UserWarning, module=r"^gpib_ctypes\.gpib\.gpib$")
             apxi = stack.enter_context(APXI(self.cfg["apxi_ip"], timeout=self.cfg["apxi_timeout_s"]))
             connected = {}
             for name in instruments:
@@ -283,11 +286,14 @@ class FactoryTest:
         analyzer.write("SWE:TIME:AUTO ON" if sweep_s is None else f"SWE:TIME {sweep_s:.9g} S")
         analyzer.write(f"DISP:WIND:TRAC:Y {display_range_db:g} DB")
         analyzer.write("DISP:TRAC1:MODE WRIT")
+        # 参考线位于顶部时，纵轴下限等于参考电平减去显示跨度。
+        analyzer.write("DISP:WIND:TRAC:Y:RPOS 100")
         check_scpi(analyzer.query)
         if verify:
             expected = {"FREQ:STAR?": start_hz, "FREQ:STOP?": stop_hz, "BAND?": rbw_hz,
                         "BAND:VID?": vbw_hz, "INP:ATT?": attenuation_db, "SWE:POIN?": points,
-                        "DISP:WIND:TRAC:Y:RLEV?": reference_dbm, "DISP:WIND:TRAC:Y?": display_range_db}
+                        "DISP:WIND:TRAC:Y:RLEV?": reference_dbm, "DISP:WIND:TRAC:Y?": display_range_db,
+                        "DISP:WIND:TRAC:Y:RPOS?": 100}
             if sweep_s is not None:
                 expected["SWE:TIME?"] = sweep_s
             for command, value in expected.items():
