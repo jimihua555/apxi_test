@@ -360,7 +360,7 @@ class FactoryTest:
     def markers(analyzer, frequencies_hz):
         for index, frequency_hz in enumerate(frequencies_hz, start=1):
             analyzer.write(f"CALC:MARK{index}:STAT ON")
-            analyzer.write(f"CALC:MARK{index}:X {frequency_hz:g} HZ")
+            analyzer.write(f"CALC:MARK{index}:X {frequency_hz:.15g} HZ")
         check_scpi(analyzer.query)
 
     def awg_report_board(self, card_name):
@@ -420,12 +420,21 @@ class FactoryTest:
                 and y[i] >= threshold_dbm]
         ranked = sorted(spur, key=lambda i: y[i], reverse=True)
         found = y[carrier] >= threshold_dbm and (not ranked or y[carrier] >= y[ranked[0]])
-        marker_bins = [carrier, *ranked[:3]] if found else ranked[:4]
         if path is not None:
             if not found:
                 path = path.with_name(f"{path.stem}_待复测.png")
+            # 仪器标记按屏幕峰值排序。曲线计算仍使用底噪门限以上的有效峰。
+            marker_bins = []
+            for index in sorted(peaks, key=lambda index: y[index], reverse=True):
+                if y[index] <= floor:
+                    break
+                peak_hz = x[index]
+                if peak_hz > guard_hz and all(abs(peak_hz - x[marked]) > guard_hz for marked in marker_bins):
+                    marker_bins.append(index)
+                    if len(marker_bins) == 4:
+                        break
             analyzer.write("DISP:MTAB ON")
-            self.markers(analyzer, [x[i] for i in marker_bins])
+            self.markers(analyzer, [x[index] for index in marker_bins])
             rs_screenshot(analyzer.inst, path)
         if not found:
             reason = f"{frequency_mhz:g} MHz 未确认载波"
@@ -435,9 +444,6 @@ class FactoryTest:
             if path is not None:
                 reason += f"，诊断图 {path.name}"
             raise MeasurementUnavailable(reason)
-        if path is not None:
-            powers = "  ".join(f"M{number}={y[i]:.2f} dBm" for number, i in enumerate(marker_bins, 1))
-            print(f"{path.stem}  {powers}")
         # 用设定频率计算整数倍，避免将迹线频点的分辨率误差随谐波次数放大。
         start_hz = profile["start_hz"]
         stop_hz = start_hz + profile["span_hz"]
