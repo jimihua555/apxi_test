@@ -859,7 +859,10 @@ class FactoryTest:
         phases = np.random.default_rng(cfg["phase_seed"]).uniform(0, 180, len(frequencies))
         params = [tone(float(f), cfg["total_amplitude"] / len(frequencies), phase_deg=float(p))
                   for f, p in zip(frequencies, phases)]
-        for mode in cfg["modes"]:
+        modes = cfg["modes"]
+        if type(modes) is int:
+            modes = (modes,)
+        for mode in modes:
             capture_channels = [ch for ch in cfg["channels_by_mode"][mode] if ch in channels]
             if not capture_channels:
                 continue
