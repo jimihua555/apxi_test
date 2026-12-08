@@ -513,6 +513,8 @@ class FactoryTest:
             single_tone = {"frequency_mhz": single_tone}
         if single_tone is not None and not isinstance(single_tone, dict):
             raise ValueError(f"Shell2 的 single_tone[{kind!r}] 请填写 None、MHz 数值或单点设置字典")
+        if single_tone is not None and self.cfg.get("rf_plot_only", False):
+            raise ValueError(f"只绘图需要整轮扫频，请将 Shell2 的 single_tone[{kind!r}] 设为 None")
         single_tone_card_name = single_tone.get("card_name") if single_tone is not None else None
         if item == "isolation" and kind == "AWG" and not self.cfg["spectrum"].get("awg_isolation_profiles"):
             self.require_spectrum_settings("isolation")
@@ -560,7 +562,7 @@ class FactoryTest:
     def tone_channel(self, kind, folder, label, card, analyzer, channel, amplitude, single_tone):
         single_tone_profile = None
         if single_tone is None:
-            shot_frequencies = self.cfg["rf_frequencies_mhz"]
+            report_frequencies = self.cfg["rf_frequencies_mhz"]
             sweep_frequencies = self.cfg.get("rf_sweep_frequencies_mhz", self.cfg.get("dds_sweep_frequencies_mhz", ()))
         else:
             frequency_mhz = single_tone.get("frequency_mhz")
@@ -578,17 +580,24 @@ class FactoryTest:
             stop_hz = start_hz + profile["span_hz"]
             if not start_hz / 1e6 <= frequency_mhz <= stop_hz / 1e6:
                 raise ValueError(f"{frequency_mhz:g} MHz 超出量程 {single_tone_profile} 的频率范围")
-            shot_frequencies = (frequency_mhz,)
+            report_frequencies = (frequency_mhz,)
             sweep_frequencies = ()
-        frequencies = sorted(set(shot_frequencies).union(sweep_frequencies)) if sweep_frequencies else shot_frequencies
+        plot_only = self.cfg.get("rf_plot_only", False)
+        if plot_only:
+            if not sweep_frequencies:
+                raise ValueError("只绘图需要扫频点，请检查 Shell3 的 RF_SWEEP_MHZ")
+            frequencies = sweep_frequencies
+        else:
+            frequencies = sorted(set(report_frequencies).union(sweep_frequencies)) if sweep_frequencies else report_frequencies
         unavailable = []
         measurements = {}
         # DDS 连续改频。AWG 每点重新装载序列，避免沿用上一点的输出。
         with self.output(card, kind) if kind == "DDS" else nullcontext():
             for frequency_mhz in frequencies:
-                take_screenshot = frequency_mhz in shot_frequencies
-                # 其他扫频点沿用已有的 10 MHz 或 50 MHz Word 量程。
-                profile_frequency = frequency_mhz if take_screenshot else (10 if frequency_mhz <= 40 else 50)
+                is_report_frequency = frequency_mhz in report_frequencies
+                # 只绘图时，报告频点也使用该频点原有的 Word 量程。
+                profile_frequency = frequency_mhz if is_report_frequency else (10 if frequency_mhz <= 40 else 50)
+                take_screenshot = is_report_frequency and not plot_only
                 profile_name = single_tone_profile or self.tone_profile_name(
                     kind, channel, profile_frequency, card_name=card.name)
                 if profile_name is None:
