@@ -963,7 +963,7 @@ class FactoryTest:
             check_scpi(inst.query)
         rs_screenshot(inst, path)
 
-    def configure_scope(self, scope, connections, scale_s, scale_v, termination=1e6):
+    def configure_scope(self, scope, connections, scale_s, scale_v, termination=1e6, *, high_impedance_input=None):
         from mdo34_wrapper import AcquisitionMode, Coupling, StopAfter
 
         cfg = self.cfg["scope"]
@@ -981,7 +981,7 @@ class FactoryTest:
             channel.on = is_connected
             if is_connected:
                 channel.coupling = Coupling.DC
-                channel.termination = termination
+                channel.termination = 1e6 if index + 1 == high_impedance_input else termination
                 channel.set_attenuation(cfg["probe_attenuation"][index + 1])
                 channel.bandwidth = cfg["bandwidth"]
                 channel.scale = scale_v
@@ -1057,12 +1057,36 @@ class FactoryTest:
         finally:
             scope.stop()
 
-    def fire_timer(self, timer, target):
+    @contextmanager
+    def timer_monitor_route(self, timer, monitor_slot):
+        if monitor_slot is None:
+            yield
+            return
+        address = 0x00EF * 4
+        previous = timer.read_reg(address)
+        if previous is None:
+            raise RuntimeError("未读到 Timer 监视寄存器")
+        # 寄存器使用跳过槽 10 的内部索引，Timer.run 使用面板槽号。
+        slot_index = monitor_slot - (1 if monitor_slot < 10 else 2)
+        value = 0x100 + slot_index
+        try:
+            apply(timer.write_reg, address, value)
+            if timer.read_reg(address) != value:
+                raise RuntimeError(f"Timer 监视寄存器读回不符，请核对面板槽 {monitor_slot}")
+            sleep(0.1)
+            yield
+        finally:
+            apply(timer.write_reg, address, previous)
+
+    def fire_timer(self, timer, target, monitor_slot=None):
         cfg = self.cfg["timer_trigger"]
-        reply = apply(timer.run, [dict(slot=target.slot, pulse_num=1, pulse_period=cfg["period_us"],
-                                       pulse_thigh=cfg["high_us"])], group=cfg["group"])
-        if target.slot not in reply.executed_channels:
-            raise RuntimeError(f"Timer 未触发面板槽 {target.slot}：{reply}")
+        slots = [target.slot] if monitor_slot is None else [monitor_slot, target.slot]
+        table = [dict(slot=slot, pulse_num=1, pulse_period=cfg["period_us"], pulse_thigh=cfg["high_us"])
+                 for slot in slots]
+        reply = apply(timer.run, table, group=cfg["group"])
+        missing = [str(slot) for slot in slots if slot not in reply.executed_channels]
+        if missing:
+            raise RuntimeError(f"Timer 未触发面板槽 {', '.join(missing)}：{reply}")
 
     def dds_pulse_cursor_delta(self, scope, source, sample_step_s, start_s, stop_s):
         """在刚停住的波形上标出起止，读回 MDO34 的 Δt（秒）。"""
@@ -1241,28 +1265,46 @@ class FactoryTest:
         with self.bench("scope") as (apxi, instruments):
             card, timer, scope = self.card(apxi, kind.lower()), self.card(apxi, "timer"), instruments["scope"]
             links, description = self.scope_connections(kind, channels)
+            monitor_slot = cfg.get("monitor_slot") if kind == "LDC" else None
+            monitor_input = cfg.get("monitor_scope_input") if kind == "LDC" else None
+            if monitor_slot is not None and (type(monitor_slot) is not int or monitor_slot not in range(2, 19)
+                                             or monitor_slot in (10, card.slot)):
+                raise ValueError(f"Timer 监视槽须填 2–18，跳过槽 10 和 LDC 实际槽 {card.slot}")
+            display_links = links.copy()
+            trigger_input = next(iter(links))
+            if monitor_input is not None:
+                if (monitor_slot is None or type(monitor_input) is not int or monitor_input not in range(1, 5)
+                        or monitor_input in links):
+                    raise ValueError("Timer 监视线须有监视槽，并接到独立的示波器 CH1–CH4")
+                display_links[monitor_input] = "Timer Trigger"
+                description += f"，Timer 监视输出 → 示波器 CH{monitor_input}"
+                trigger_input = monitor_input
             loads = (cfg["voltage_and_termination"] if kind == "TTL"
                      else [(None, cfg.get("termination_ohm", 1e6))])
             for voltage, termination in loads:
                 voltage_label = f"{voltage:g}V_" if voltage is not None else ""
-                self.ready(f"{description}。{voltage_label.replace('_', ' ')}终端 {termination:g} Ω，Timer 触发目标槽 {card.slot}。")
+                slots_text = str(card.slot) if monitor_slot is None else f"{monitor_slot}、{card.slot}"
+                self.ready(f"{description}。{voltage_label.replace('_', ' ')}终端 {termination:g} Ω，Timer 触发面板槽 {slots_text}。")
                 scale_v = cfg["scope_v_div_by_load"][termination] if "scope_v_div_by_load" in cfg else cfg["scope_v_div"]
-                trigger_v = cfg["trigger_v_by_load"][termination] if "trigger_v_by_load" in cfg else cfg["trigger_v"]
-                self.configure_scope(scope, links, cfg["scope_s_div"], scale_v, termination)
-                with self.output(card, kind):
+                edge_v = cfg["trigger_v_by_load"][termination] if "trigger_v_by_load" in cfg else cfg["trigger_v"]
+                scope_trigger_v = cfg["monitor_trigger_v"] if monitor_input is not None else edge_v
+                self.configure_scope(scope, display_links, cfg["scope_s_div"], scale_v, termination,
+                                     high_impedance_input=monitor_input)
+                with self.timer_monitor_route(timer, monitor_slot), self.output(card, kind):
                     if kind == "LDC":
                         segments = [ldc_segment(*segment) for segment in cfg["segments"]]
                         self.program_ldc(card, channels, segments)
                     else:
                         self.program_ttl(card, channels, voltage, cfg["width_ns"], cfg["pulses"])
                     for attempt in range(1, cfg["shots"] + 1):
-                        self.scope_single(scope, f"CH{next(iter(links))}", trigger_v, lambda: self.fire_timer(timer, card))
+                        self.scope_single(scope, f"CH{trigger_input}", scope_trigger_v,
+                                          lambda: self.fire_timer(timer, card, monitor_slot))
                         path = self.path(folder, f"{voltage_label}{termination:g}ohm_第{attempt:02d}次")
                         self.scope_screenshot(scope, path)
                         edges = {}
                         for index, label in links.items():
                             time_s, voltage_v = self.scope_waveform(scope, f"CH{index}")
-                            transitions = rising_edges(time_s, voltage_v, trigger_v)
+                            transitions = rising_edges(time_s, voltage_v, edge_v)
                             if not len(transitions):
                                 raise RuntimeError(f"{label} 没有采到上升沿")
                             edges[label] = float(transitions[0])
