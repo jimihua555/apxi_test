@@ -375,7 +375,11 @@ class FactoryTest:
         if kind == "DDS":
             apply(card.freqch_trigger_disable, channels)
             apply(card.freqch_open, channels)
-            apply(card.config_sequence, channels, params_table=params, play_table=list(range(len(params))))
+            # DDS 常规模式的零时长表示连续输出，序列模式校验每段脉冲时长。
+            if len(params) == 1 and params[0].get("type", 0) == 0 and params[0].get("duration_time", 0) == 0:
+                apply(card.config_normal, channels, **params[0])
+            else:
+                apply(card.config_sequence, channels, params_table=params, play_table=list(range(len(params))))
             apply(card.freqch_trigger_enable, channels)
             return
         if nco_mhz is None:
