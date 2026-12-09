@@ -708,6 +708,8 @@ class FactoryTest:
                     params = awg_tone(frequency_mhz, amplitude) if kind == "AWG" else tone(frequency_mhz, amplitude)
                     self.program_rf(card, kind, [channel - 1], [params])
                     apply(card.trigger)
+                    if kind == "AWG":
+                        sleep(self.cfg.get("awg_settle_s", 1))
                     for ratio, corr in self.cfg["noise_modes"]:
                         path = self.path(folder, f"CH{channel}_RBW{ratio:g}pct_CORR{corr}")
                         self.noise_screenshot(instruments["phase"], path, ratio, corr, carrier_hz=frequency_mhz * 1e6)
@@ -997,19 +999,25 @@ class FactoryTest:
         cfg = self.cfg["noise"]
         inst = analyzer.inst
         is_fswp = carrier_hz is not None and "FSWP" in inst.query("*IDN?").upper()
-        analyzer.Reset()
         start_hz = cfg["start_hz"]
         stop_hz = cfg["baseband_stop_hz"] if carrier_hz is None else cfg["phase_stop_hz"]
-        inst.write(":CONF:PNO:MEAS BAS" if carrier_hz is None else ":CONF:PNO:MEAS PNO")
+        if is_fswp:
+            inst.write("*CLS")
+            if inst.query(":INST:SEL?").strip().upper() != "PNO":
+                inst.write(":INST:SEL PNO")
+            inst.write(":ABOR")
+            if inst.query(":CONF:PNO:MEAS?").strip().upper() != "PNO":
+                inst.write(":CONF:PNO:MEAS PNO")
+        else:
+            analyzer.Reset()
+            inst.write(":CONF:PNO:MEAS BAS" if carrier_hz is None else ":CONF:PNO:MEAS PNO")
         inst.write(":INIT:CONT OFF")
         if carrier_hz is None:
             inst.write(":INP:SEL ABB")
         else:
             if is_fswp:
-                # 先停止连续测量，再设置固定载波。实际载波在单次采集后读回。
-                inst.write(":ABOR")
-                inst.write(":SENS:ADJ:CONF:FREQ:AUT:STAT OFF")
-                inst.write(f":SENS:FREQ:CENT {carrier_hz:.15g} HZ")
+                if inst.query(":INP:SEL?").strip().upper() != "RF":
+                    inst.write(":INP:SEL RF")
             else:
                 inst.write(f":SENS:FREQ:CARR {carrier_hz}Hz")
                 inst.write(":SENS:FREQ:CARR:TRAC:STAT OFF")
@@ -1020,6 +1028,10 @@ class FactoryTest:
                         f":FREQ:STAR {start_hz}Hz", f":FREQ:STOP {stop_hz}Hz",
                         f":SENS:LIST:BWID:RES:RAT {rbw_pct}", f":SENS:SWE:XFAC {corr}"):
             inst.write(command)
+        if is_fswp:
+            # 采集前可能读到上一次的载波。单次采集完成后再核对本次读回。
+            inst.write(":SENS:ADJ:CONF:FREQ:AUT:STAT OFF")
+            inst.write(f":SENS:FREQ:CENT {carrier_hz:.15g} HZ")
         check_scpi(inst.query)
         analyzer.start_measurement(wait=True)
         check_scpi(inst.query)
