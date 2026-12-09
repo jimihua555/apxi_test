@@ -377,7 +377,8 @@ class FactoryTest:
         apply(card.freqch_trigger_enable, frequency_channels)
 
     def configure_spectrum(self, analyzer, start_hz, stop_hz, rbw_hz, *, vbw_hz=None, sweep_s=None,
-                           reference_dbm=None, attenuation_db=None, points=None, verify=False):
+                           reference_dbm=None, attenuation_db=None, points=None, verify=False,
+                           display_bottom_dbm=None, sweep_type=None, preamp_on=None):
         from math import isclose
 
         settings = self.cfg["spectrum"]
@@ -385,7 +386,8 @@ class FactoryTest:
         reference_dbm = settings["reference_dbm"] if reference_dbm is None else reference_dbm
         attenuation_db = settings["attenuation_db"] if attenuation_db is None else attenuation_db
         points = settings["points"] if points is None else points
-        display_bottom_dbm = settings.get("display_bottom_dbm", -100)
+        if display_bottom_dbm is None:
+            display_bottom_dbm = settings.get("display_bottom_dbm", -100)
         display_range_db = reference_dbm - display_bottom_dbm
         if not 1 <= display_range_db <= 200:
             raise ValueError("频谱纵轴下限须比参考电平低 1 至 200 dB，请核对固定参数 display_bottom_dbm")
@@ -395,6 +397,8 @@ class FactoryTest:
         analyzer.write("TRIG:SOUR IMM")
         analyzer.SetPowerUnit("DBM")
         analyzer.DelAllMarker()
+        if preamp_on is not None:
+            analyzer.write(f"INP:GAIN:STAT {'ON' if preamp_on else 'OFF'}")
         current_attenuation_db = float(analyzer.query("INP:ATT?"))
         # 参考电平上限受输入衰减影响，避免切换期间组合越界。
         if attenuation_db >= current_attenuation_db:
@@ -406,6 +410,8 @@ class FactoryTest:
         analyzer.SetStartAndStopFreq(start_hz, stop_hz)
         analyzer.SetPoints(points)
         analyzer.SetRBWAndVBW(rbw_hz, vbw_hz)
+        if sweep_type is not None:
+            analyzer.write(f"SWE:TYPE {sweep_type}")
         analyzer.write("SWE:TIME:AUTO ON" if sweep_s is None else f"SWE:TIME {sweep_s:.9g} S")
         analyzer.write("DISP:TRAC:Y:SPAC LOG")
         analyzer.write("DISP:TRAC:Y:MODE ABS")
@@ -423,6 +429,12 @@ class FactoryTest:
                         "DISP:WIND:TRAC:Y:RPOS?": 100}
             if sweep_s is not None:
                 expected["SWE:TIME?"] = sweep_s
+            if preamp_on is not None:
+                expected["INP:GAIN:STAT?"] = int(preamp_on)
+            if sweep_type is not None:
+                actual_type = analyzer.query("SWE:TYPE?").strip().upper()
+                if actual_type != sweep_type:
+                    raise RuntimeError(f"频谱仪扫频模式期望 {sweep_type}，读回 {actual_type}")
             for command, value in expected.items():
                 reading = float(analyzer.query(command))
                 if not isclose(reading, value, rel_tol=1e-6, abs_tol=0.00051 if command == "SWE:TIME?" else 0.01):
@@ -475,7 +487,10 @@ class FactoryTest:
         self.configure_spectrum(analyzer, start_hz, start_hz + profile["span_hz"], profile["rbw_hz"],
                                 vbw_hz=profile["vbw_hz"], sweep_s=profile["sweep_s"],
                                 reference_dbm=profile.get("reference_dbm"),
-                                attenuation_db=profile.get("attenuation_db"), verify=True)
+                                attenuation_db=profile.get("attenuation_db"), points=profile.get("points"),
+                                display_bottom_dbm=profile.get("display_bottom_dbm"),
+                                sweep_type=profile.get("sweep_type"), preamp_on=profile.get("preamp_on"),
+                                verify=True)
         return profile
 
     def configure_tone_spectrum(self, analyzer, kind, channel, frequency_mhz, profile_name=None):
@@ -877,10 +892,11 @@ class FactoryTest:
         import numpy as np
 
         cfg = self.cfg["multitone"]
-        profiles = cfg.get("profiles")
-        if profiles:
-            profile_name = profiles[self.awg_report_board(card.name)]
-        elif cfg["scan_start_hz"] is None or cfg["scan_stop_hz"] is None or cfg["vbw_hz"] is None:
+        profile_name = cfg.get("profile")
+        if profile_name is None and cfg.get("profiles"):
+            profile_name = cfg["profiles"][self.awg_report_board(card.name)]
+        if profile_name is None and (cfg["scan_start_hz"] is None or cfg["scan_stop_hz"] is None
+                                     or cfg["vbw_hz"] is None):
             raise ValueError("请在固定参数中填写多音频谱设置")
         frequencies = np.linspace(cfg["first_mhz"], cfg["last_mhz"], 128)
         phases = np.random.default_rng(cfg["phase_seed"]).uniform(0, 180, len(frequencies))
@@ -902,7 +918,7 @@ class FactoryTest:
                     if index:
                         self.ready(f"保持 {mode} 音输出，频谱仪移接到 {label} CH{channel}。")
                     path = self.path(folder, f"{mode}音_CH{channel}")
-                    if profiles:
+                    if profile_name is not None:
                         self.configure_report_spectrum(analyzer, profile_name)
                     else:
                         self.configure_spectrum(analyzer, cfg["scan_start_hz"], cfg["scan_stop_hz"], cfg["rbw_hz"],
