@@ -461,7 +461,8 @@ class FactoryTest:
 
     def tone_profile_name(self, kind, channel, frequency_mhz, card_name=None):
         profiles = self.cfg["spectrum"]["tone_profiles"][kind]
-        if kind == "AWG" and self.cfg.get("awg_report_boards"):
+        # 旧版 Notebook 的 AWG 单音量程按报告图组嵌套。
+        if kind == "AWG" and any(isinstance(group, dict) for group in profiles.values()):
             profiles = profiles[self.awg_report_board(card_name)]
         channel_profiles = profiles.get(frequency_mhz)
         if channel_profiles and 1 <= channel <= len(channel_profiles):
