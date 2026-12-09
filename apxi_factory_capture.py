@@ -931,7 +931,10 @@ class FactoryTest:
         if type(modes) is int:
             modes = (modes,)
         for mode in modes:
-            capture_channels = [ch for ch in cfg["channels_by_mode"][mode] if ch in channels]
+            mode_channels = cfg["channels_by_mode"][mode]
+            if type(mode_channels) is int:
+                mode_channels = self.rf_channels("AWG", mode_channels)
+            capture_channels = [ch for ch in mode_channels if ch in channels]
             if not capture_channels:
                 continue
             self.ready(f"{label} {mode} 音模式，连接第一个待测输出 CH{capture_channels[0]} 到频谱仪。")
