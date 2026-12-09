@@ -375,11 +375,14 @@ class FactoryTest:
         if kind == "DDS":
             apply(card.freqch_trigger_disable, channels)
             apply(card.freqch_open, channels)
-            # DDS 常规模式的零时长表示连续输出，序列模式校验每段脉冲时长。
-            if len(params) == 1 and params[0].get("type", 0) == 0 and params[0].get("duration_time", 0) == 0:
-                apply(card.config_normal, channels, **params[0])
-            else:
-                apply(card.config_sequence, channels, params_table=params, play_table=list(range(len(params))))
+            # 当前 DDS 固件的时长校验会拒绝零时长。
+            if (len(params) == 1 and params[0].get("type", 0) == 0
+                    and params[0].get("duration_time", 0) == 0):
+                duration_us = self.cfg.get("dds_tone_duration_s", 30) * 1e6
+                if not 0.12 <= duration_us < float("inf"):
+                    raise ValueError("Shell3 的 dds_tone_duration_s 须为有限秒数，至少 0.00000012 秒")
+                params = [{**params[0], "duration_time": duration_us}]
+            apply(card.config_sequence, channels, params_table=params, play_table=list(range(len(params))))
             apply(card.freqch_trigger_enable, channels)
             return
         if nco_mhz is None:
