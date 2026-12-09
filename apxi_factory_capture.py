@@ -1181,10 +1181,11 @@ class FactoryTest:
                         apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples,
                               delay_time=0, play_contine=False)
 
-                        # SDK 标准混合序列：首尾是相同的 100 MHz、100 ns DDS 段。
-                        dds_pulse = dict(type=0x00, start_freq=100, end_freq=100, freq_ramp_time=1000,
+                        # SDK 标准混合序列：首尾使用相同的 DDS 段。
+                        dds_mhz, dds_us = cfg.get("mixed_dds_mhz_us", (100, 0.1))
+                        dds_pulse = dict(type=0x00, start_freq=dds_mhz, end_freq=dds_mhz, freq_ramp_time=1000,
                                          freq_ramp_cnt=1024, start_amp=1, end_amp=1, amp_ramp_time=5000,
-                                         amp_ramp_cnt=1024, phase=10, duration_time=0.1)
+                                         amp_ramp_cnt=1024, phase=10, duration_time=dds_us)
                         # 波形下载用样点数，混合序列的结束位置按标准示例取样点数 / 16。
                         awg_pulse = dict(type=0xFF, wave_start_point=0, wave_end_point=round(samples / 16),
                                          freq_ramp_time=1000, freq_ramp_cnt=1024,
@@ -1201,7 +1202,8 @@ class FactoryTest:
                     first_mhz = params[0]["start_freq"]
                     first_us = params[0]["duration_time"]
                     time_s, voltage_v = self.scope_waveform(scope, scope_source)
-                    name = "DDS1_AWG1_DDS2" if mixed else "100MHz_100ns_200MHz_200ns"
+                    name = "DDS1_AWG1_DDS2" if mixed else "_".join(
+                        f"{row['start_freq']:g}MHz_{row['duration_time'] * 1000:g}ns" for row in params)
                     path = self.path(card_folder, f"CH{channel}_{name}")
                     try:
                         start_s, stop_s = dds_pulse_edges(time_s, voltage_v, first_mhz * 1e6, cfg["trigger_v"])
