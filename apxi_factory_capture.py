@@ -220,10 +220,28 @@ class FactoryTest:
         address = self.cfg["visa_addresses"][name]
         if name == "fpl":
             from fpl1026_wrapper import FPL1026
+            from pyvisa.constants import StatusCode
+            from pyvisa.errors import VisaIOError
 
             instrument = FPL1026(address)
-            instrument.inst.timeout = self.cfg["fpl_timeout_ms"]
-            return instrument, instrument.GetID
+            if address.upper().endswith("::SOCKET"):
+                instrument.inst.read_termination = instrument.inst.write_termination = "\n"
+            measurement_timeout_ms = self.cfg["fpl_timeout_ms"]
+
+            def identify():
+                # 识别设备只读一行，单次扫频和截图继续使用独立的测量超时。
+                instrument.inst.timeout = min(5000, measurement_timeout_ms)
+                try:
+                    return instrument.GetID()
+                except VisaIOError as error:
+                    if error.error_code != StatusCode.error_timeout:
+                        raise
+                    raise RuntimeError(f"FPL1026 型号查询（*IDN?）超时：{address}。"
+                                       "请核对频谱仪 LAN 和 VISA 地址。") from error
+                finally:
+                    instrument.inst.timeout = measurement_timeout_ms
+
+            return instrument, identify
         if name == "phase":
             from fspn_wrapper import FSPNDriver
 
@@ -310,8 +328,8 @@ class FactoryTest:
         print(f"{path.stem}  {readings}")
 
     def ready(self, instructions):
-        print(instructions)
-        if input("接线和设置已就绪后按 Enter，输入 q 取消本单元：").strip():
+        print(f"{instructions}\n接好线后，在输入框按 Enter 继续，输入 q 取消。", flush=True)
+        if input("确认接线并继续（Enter）／取消（q）：").strip():
             raise KeyboardInterrupt("已取消本单元")
 
     @contextmanager
