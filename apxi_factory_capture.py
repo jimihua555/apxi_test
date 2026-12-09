@@ -14,6 +14,7 @@ from uuid import uuid4
 RF_CHANNELS = tuple(range(4))
 DC_CHANNELS = tuple(range(32))
 AWG_FREQUENCY_CHANNELS = tuple(range(128))
+AWG_DEFAULT_SEQUENCE_DURATION_US = 0.1
 AWG_CLOSED_OUTPUT_WARNING = r"^freqch ([0-9]+): all mapped physical outputs closed; skipped$"
 
 
@@ -368,6 +369,9 @@ class FactoryTest:
         frequency_channels = range(len(params))
         apply(card.freqch_open, frequency_channels)
         apply(card.freqch_trigger_delay, ch=frequency_channels, delay=self.cfg["awg_trigger_delay_us"])
+        # 当前 AWG 固件拒绝零时长，用已验证的 0.1 µs 配置单段输出。
+        params = [{**p, "duration_time": AWG_DEFAULT_SEQUENCE_DURATION_US} if p.get("duration_time", 0) == 0 else p
+                  for p in params]
         apply(card.config_sequence, params_table={i: [p] for i, p in enumerate(params)},
               play_table={i: [0] for i in frequency_channels})
         apply(card.freqch_trigger_enable, frequency_channels)
