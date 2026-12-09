@@ -1199,37 +1199,35 @@ class FactoryTest:
                     if mixed:
                         timer = self.card(apxi, "timer")
                         sample_rate_hz = cfg["sample_rate_hz"]
-                        wave_duration_us = cfg.get("wave_duration_us")
-                        if wave_duration_us is None:
-                            samples = cfg["wave_samples"]
-                            wave_duration_us = samples / sample_rate_hz * 1e6
-                        else:
-                            # SDK 要求波形长度为 16 个样点的整数倍。
-                            samples = round(wave_duration_us * 1e-6 * sample_rate_hz / 16) * 16
-                            if not 16 <= samples <= 524288:
-                                raise ValueError("AWG 波包时长超出 SDK 支持的采样点数范围")
+                        samples = cfg.get("wave_samples", 256)
+                        wave_duration_us = cfg.get("wave_duration_us", 0.3)
+                        if not 16 <= samples <= 524288 or samples % 16:
+                            raise ValueError("AWG 波包样点数须为 16 至 524288 之间的 16 的倍数")
                         n = np.arange(samples)
                         wave = (np.exp(-0.5 * ((n - samples / 2) / (samples / 10)) ** 2)
                                 * np.sin(2 * np.pi * cfg["wave_frequency_mhz"] * 1e6 * n / sample_rate_hz))
                         apply(card.open, selected)
+                        apply(card.freqch_open, selected)
                         apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples,
                               delay_time=0, play_contine=False)
 
                         # SDK 标准混合序列：首尾使用相同的 DDS 段。
-                        dds_mhz, dds_us = cfg.get("mixed_dds_mhz_us", (100, 0.2))
+                        dds_mhz, dds_us = cfg.get("mixed_dds_mhz_us", (100, 0.3))
                         dds_pulse = dict(type=0x00, start_freq=dds_mhz, end_freq=dds_mhz, freq_ramp_time=1000,
                                          freq_ramp_cnt=1024, start_amp=1, end_amp=1, amp_ramp_time=5000,
                                          amp_ramp_cnt=1024, phase=10, duration_time=dds_us)
-                        # 两个 SDK 接口均使用实际样点数表示波形的结束位置。
-                        awg_pulse = dict(type=0xFF, wave_start_point=0, wave_end_point=samples,
+                        # 按台架参考驱动，下载用样点数，混合序列的地址用每 16 点一组。
+                        awg_pulse = dict(type=0xFF, wave_start_point=0, wave_end_point=samples // 16,
                                          freq_ramp_time=1000, freq_ramp_cnt=1024,
                                          start_amp=cfg["wave_amplitude"], end_amp=1, amp_ramp_time=5000,
                                          amp_ramp_cnt=1024, phase=10, duration_time=wave_duration_us)
                         params = [dds_pulse, awg_pulse, dds_pulse.copy()]
+                        apply(card.freqch_trigger_enable, selected)
+                        apply(card.config_sequence, selected, params_table=params, play_table=[0, 1, 2])
                     else:
                         amplitude = self.cfg["rf_amplitude"]
                         params = [tone(f, amplitude, duration, phase_deg=10) for f, duration in cfg["segments_mhz_us"]]
-                    self.program_rf(card, "DDS", selected, params)
+                        self.program_rf(card, "DDS", selected, params)
                     fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
                     scope_source = f"CH{source}"
                     self.scope_single(scope, scope_source, cfg["trigger_v"], fire)
