@@ -1380,6 +1380,25 @@ class FactoryTest:
                 plt.close(fig)
             self.record(path, vpp_v=vpp_v)
 
+    @staticmethod
+    def sync_positions_div(links, monitor_input, cfg, scale_v):
+        """按电压基线换算示波器垂直位置，旧配置的格值原样返回。"""
+        if "monitor_position_v" not in cfg:
+            positions_div = dict(zip(links, cfg.get("scope_positions_div", ())))
+            if monitor_input is not None:
+                positions_div[monitor_input] = cfg.get("monitor_position_div", 0)
+            return positions_div
+        baseline_v = cfg["monitor_position_v"]
+        spacing_v = cfg["scope_spacing_v"]
+        positions_div = {channel: (baseline_v - spacing_v * (index + 1)) / scale_v
+                         for index, channel in enumerate(links)}
+        if monitor_input is not None:
+            positions_div[monitor_input] = baseline_v / scale_v
+        if max(abs(position) for position in positions_div.values()) > 8:
+            raise ValueError(f"Timer 基线 {baseline_v:g} V、间距 {spacing_v:g} V 超出示波器 ±8 格，"
+                             "请加大 Shell15 的 ldc_sync_scope_v_div")
+        return positions_div
+
     def synchronized_outputs(self, folder, kind):
         folder = self.module_folder(kind, folder)
         cfg = self.cfg["ldc_sync" if kind == "LDC" else "ttl_sync"]
@@ -1393,7 +1412,6 @@ class FactoryTest:
                                              or monitor_slot in (10, card.slot)):
                 raise ValueError(f"Timer 监视槽须填 2–18，跳过槽 10 和 LDC 实际槽 {card.slot}")
             display_links = links.copy()
-            positions_div = dict(zip(links, cfg.get("scope_positions_div", ())))
             input_terminations = {}
             trigger_input = next(iter(links))
             if monitor_input is not None:
@@ -1401,7 +1419,6 @@ class FactoryTest:
                         or monitor_input in links):
                     raise ValueError("Timer 监视线须有监视槽，并接到独立的示波器 CH1–CH4")
                 display_links[monitor_input] = "Timer Trigger"
-                positions_div[monitor_input] = cfg.get("monitor_position_div", 0)
                 input_terminations[monitor_input] = cfg.get("monitor_termination_ohm", 1e6)
                 description += (f"，Timer 监视输出 → 示波器 CH{monitor_input}"
                                 f"（{input_terminations[monitor_input]:g} Ω）")
@@ -1415,6 +1432,7 @@ class FactoryTest:
                 scale_v = cfg["scope_v_div_by_load"][termination] if "scope_v_div_by_load" in cfg else cfg["scope_v_div"]
                 edge_v = cfg["trigger_v_by_load"][termination] if "trigger_v_by_load" in cfg else cfg["trigger_v"]
                 scope_trigger_v = cfg["monitor_trigger_v"] if monitor_input is not None else edge_v
+                positions_div = self.sync_positions_div(display_links, monitor_input, cfg, scale_v)
                 self.configure_scope(scope, display_links, cfg["scope_s_div"], scale_v, termination,
                                      positions_div=positions_div, input_terminations=input_terminations)
                 with self.timer_monitor_route(timer, monitor_slot), self.output(card, kind):
