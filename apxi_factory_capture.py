@@ -1382,21 +1382,19 @@ class FactoryTest:
 
     @staticmethod
     def sync_positions_div(links, monitor_input, cfg, scale_v):
-        """按电压基线换算示波器垂直位置，旧配置的格值原样返回。"""
-        if "monitor_position_v" not in cfg:
+        """按电压基线换算三路示波器位置，Timer 监视线仍按格值定位。"""
+        if "scope_base_v" not in cfg:
             positions_div = dict(zip(links, cfg.get("scope_positions_div", ())))
-            if monitor_input is not None:
-                positions_div[monitor_input] = cfg.get("monitor_position_div", 0)
-            return positions_div
-        baseline_v = cfg["monitor_position_v"]
-        spacing_v = cfg["scope_spacing_v"]
-        positions_div = {channel: (baseline_v - spacing_v * (index + 1)) / scale_v
-                         for index, channel in enumerate(links)}
+        else:
+            base_v = cfg["scope_base_v"]
+            spacing_v = cfg["scope_spacing_v"]
+            positions_div = {channel: (base_v - spacing_v * index) / scale_v
+                             for index, channel in enumerate(links)}
+            if max(abs(position) for position in positions_div.values()) > 8:
+                raise ValueError(f"第一路基线 {base_v:g} V、间距 {spacing_v:g} V 超出示波器 ±8 格，"
+                                 "请加大 Shell15 的 ldc_sync_scope_v_div")
         if monitor_input is not None:
-            positions_div[monitor_input] = baseline_v / scale_v
-        if max(abs(position) for position in positions_div.values()) > 8:
-            raise ValueError(f"Timer 基线 {baseline_v:g} V、间距 {spacing_v:g} V 超出示波器 ±8 格，"
-                             "请加大 Shell15 的 ldc_sync_scope_v_div")
+            positions_div[monitor_input] = cfg.get("monitor_position_div", 0)
         return positions_div
 
     def synchronized_outputs(self, folder, kind):
