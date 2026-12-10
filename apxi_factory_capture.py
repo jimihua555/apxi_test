@@ -1025,6 +1025,7 @@ class FactoryTest:
         inst.write(":INIT:CONT OFF")
         if carrier_hz is None:
             inst.write(":INP:SEL ABB")
+            inst.write(":DISP:WIND1:TRAC:Y:UNIT V_SQRT_HZ")
         else:
             if is_fswp:
                 if inst.query(":INP:SEL?").strip().upper() != "RF":
@@ -1046,6 +1047,10 @@ class FactoryTest:
         check_scpi(inst.query)
         analyzer.start_measurement(wait=True)
         check_scpi(inst.query)
+        if carrier_hz is None:
+            actual_unit = inst.query(":DISP:WIND1:TRAC:Y:UNIT?").strip()
+            if actual_unit.upper() != "V_SQRT_HZ":
+                raise MeasurementUnavailable(f"基带噪声单位读回 {actual_unit}，预期 V/√Hz")
         if is_fswp:
             measured_hz = float(inst.query(":SENS:FREQ:CENT?"))
             tolerance_hz = max(1e3, carrier_hz * 1e-4)
