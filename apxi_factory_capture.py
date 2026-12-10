@@ -1325,7 +1325,13 @@ class FactoryTest:
             cfg = self.cfg["ldc_ramp"]
             inputs, description = self.scope_connections("LDC", cfg["channels"])
             self.ready(description + "。各路高阻输入。")
-            self.configure_scope(scope, inputs, cfg["scope_s_div"], self.cfg["scope"]["dc_v_div"])
+            scope_v_div = self.cfg["scope"]["dc_v_div"]
+            spacing_div = cfg.get("scope_spacing_v", 0) / scope_v_div
+            center_index = (len(inputs) - 1) / 2
+            positions_div = {scope_input: (center_index - index) * spacing_div
+                             for index, scope_input in enumerate(inputs)}
+            self.configure_scope(scope, inputs, cfg["scope_s_div"], scope_v_div,
+                                 positions_div=positions_div)
             with self.output(card, "LDC"):
                 self.program_ldc(card, cfg["channels"], [ldc_segment(*segment) for segment in cfg["segments"]])
                 self.scope_single(scope, f"CH{next(iter(inputs))}", cfg["trigger_v"], lambda: apply(card.trigger))
