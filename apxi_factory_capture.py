@@ -655,7 +655,7 @@ class FactoryTest:
             raise ValueError(f"Word 未给出全部扫频参数，请先在本测试单元填写频谱量程 spectrum.{key}")
 
     def rf_items(self, kind, item, folder, *, board_names=None, channels=None, single_tone=None,
-                 isolation_steps=None):
+                 isolation_steps=None, zero_channels=None):
         folder = self.module_folder(kind, folder)
         if item == "tone":
             # 兼容以前直接调用 tone 的 Notebook 和运行配置。
@@ -674,10 +674,15 @@ class FactoryTest:
             isolation_steps = (isolation_steps,)
         if isolation_steps is not None and (
             item != "isolation" or not isinstance(isolation_steps, (tuple, list)) or not isolation_steps
-            or any(type(step) is not int or step not in (1, 2) for step in isolation_steps)
+            or any(type(step) is not int or step not in (1, 2, 3) for step in isolation_steps)
             or len(set(isolation_steps)) != len(isolation_steps)
         ):
-            raise ValueError("隔离度步骤请填 1（正常幅度物理关断）、2（串扰）或 (1, 2)")
+            raise ValueError("隔离度步骤请填 1（正常幅度物理关断）、2（串扰）、3（DDS 零幅度开启）或它们的组合")
+        if isolation_steps is not None and 3 in isolation_steps:
+            if kind != "DDS":
+                raise ValueError("零幅度开启只用于 DDS，请把 3 从 AWG 的隔离度步骤中去掉")
+            if not zero_channels:
+                raise ValueError("零幅度开启请在 dds_isolation_Zero 填写截图通道，或去掉步骤 3")
         if item == "isolation" and kind == "AWG" and not self.cfg["spectrum"].get("awg_isolation_profiles"):
             self.require_spectrum_settings("isolation")
         unavailable = []
@@ -687,13 +692,14 @@ class FactoryTest:
                                              single_tone_card_name=single_tone_card_name):
                 try:
                     self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments,
-                                        channels, single_tone, isolation_steps)
+                                        channels, single_tone, isolation_steps, zero_channels)
                 except MeasurementUnavailable as error:
                     unavailable.append(str(error))
         if unavailable:
             raise MeasurementUnavailable("\n".join(unavailable))
 
-    def _rf_card_items(self, kind, item, folder, label, card, instruments, channels, single_tone, isolation_steps):
+    def _rf_card_items(self, kind, item, folder, label, card, instruments, channels, single_tone, isolation_steps,
+                       zero_channels=None):
         amplitude = self.cfg["rf_amplitude"]
         frequency_mhz = self.cfg["rf_reference_mhz"]
         if item == "isolation":
@@ -701,7 +707,7 @@ class FactoryTest:
             for step in steps:
                 if kind == "DDS":
                     self.dds_isolation(folder, label, card, instruments["fpl"], frequency_mhz, amplitude,
-                                       channels=channels, step=step)
+                                       channels=channels, step=step, zero_channels=zero_channels)
                 else:
                     self.isolation(kind, folder, label, card, instruments["fpl"], frequency_mhz, amplitude,
                                    channels=channels, step=step)
@@ -860,30 +866,49 @@ class FactoryTest:
         upper_db = (ceil(max(valid_values, default=2) / step_db) + 1) * step_db
         axes.set(ylim=(lower_db, upper_db), yticks=range(lower_db, upper_db + 1, step_db))
 
-    def dds_isolation(self, folder, label, card, analyzer, freq, amplitude, *, channels=None, step=None):
-        channels = self.rf_channels("DDS", channels)
+    def dds_isolation(self, folder, label, card, analyzer, freq, amplitude, *, channels=None, step=None,
+                      zero_channels=None):
+        zero_channels = self.rf_channels("DDS", zero_channels) if zero_channels else ()
+        # 换线和截图期间输出要保持，按隔离度自己的时长而不是单点截图的时长。
+        duration_us = self.cfg.get("dds_isolation_duration_s", 600) * 1e6
+        if not 0.12 <= duration_us < float("inf"):
+            raise ValueError("隔离度的 dds_isolation_duration_s 须为有限秒数，至少 0.00000012 秒")
 
         def capture(name):
             analyzer.RunOnceSweep()
             self.markers(analyzer, [freq * 1e6])
             rs_screenshot(analyzer.inst, self.path(folder, name))
 
-        if step != 1:
+        if step == 2:
             for driver, probes in self.cfg["isolation_probe_channels"]["DDS"].items():
                 self.ready(f"{label} CH{driver} → 频谱仪。确认接线后拍摄激励基线。")
                 self.configure_tone_spectrum(analyzer, "DDS", driver, freq)
                 with self.output(card, "DDS"):
-                    self.program_rf(card, "DDS", [driver - 1], [tone(freq, amplitude)])
+                    self.program_rf(card, "DDS", [driver - 1], [tone(freq, amplitude, duration_us)])
                     apply(card.trigger)
                     capture(f"串扰_CH{driver}_基线")
                     for probe in probes:
                         self.ready(f"保持 {label} CH{driver} 输出，频谱仪移接到 CH{probe}。")
                         capture(f"串扰_CH{driver}_到_CH{probe}")
-        if step == 2:
             return
 
+        if step == 3:
+            if not zero_channels:
+                raise ValueError("零幅度开启请在 dds_isolation_Zero 填写截图通道")
+            with self.output(card, "DDS"):
+                # 物理输出保持开启，四路都下发 0 幅度，记录开启状态下的残余。
+                self.program_rf(card, "DDS", RF_CHANNELS, [tone(freq, 0, duration_us)])
+                apply(card.trigger)
+                for channel in zero_channels:
+                    self.ready(f"{label} 四路已按 0 幅度连续输出，将频谱仪接到 CH{channel}。")
+                    self.configure_tone_spectrum(analyzer, "DDS", channel, freq)
+                    capture(f"dds_isolation_Zero_CH{channel}_{freq:g}MHz")
+            return
+
+        # 零幅度那一步不拍物理关断，这里才需要截图通道。
+        channels = self.rf_channels("DDS", channels)
         with self.output(card, "DDS"):
-            self.program_rf(card, "DDS", RF_CHANNELS, [tone(freq, amplitude)])
+            self.program_rf(card, "DDS", RF_CHANNELS, [tone(freq, amplitude, duration_us)])
             apply(card.trigger)
             # 只关物理输出，四个内部频率通道继续播放原幅度单音。
             apply(card.close, RF_CHANNELS)
