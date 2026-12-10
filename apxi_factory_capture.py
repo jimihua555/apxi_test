@@ -315,6 +315,15 @@ class FactoryTest:
             raise ValueError(f"{kind} 通道请填写 1 至 4 的通道号或不重复的通道列表")
         return channels
 
+    def module_folder(self, kind, folder):
+        """按被测模块的编号选择该科目的归档位置。"""
+        module_id = str(self.cfg.get("module_ids", {}).get(kind, "")).strip()
+        if not module_id:
+            return folder
+        if Path(module_id).name != module_id or module_id in (".", ".."):
+            raise ValueError(f"Shell2 的 module_{kind}_id 请填写编号或单个文件夹名")
+        return Path(module_id) / folder
+
     def path(self, folder, name):
         directory = self.root / folder
         directory.mkdir(parents=True, exist_ok=True)
@@ -647,6 +656,7 @@ class FactoryTest:
 
     def rf_items(self, kind, item, folder, *, board_names=None, channels=None, single_tone=None,
                  isolation_steps=None):
+        folder = self.module_folder(kind, folder)
         if item == "tone":
             # 兼容以前直接调用 tone 的 Notebook 和运行配置。
             if single_tone is None:
@@ -965,6 +975,7 @@ class FactoryTest:
                                 floor_target_dbm=cfg["floor_target_dbm"])
 
     def dds_attenuation(self, folder):
+        folder = self.module_folder("DDS", folder)
         channel = self.cfg["dds_atten_channel"]
         freq = self.cfg["rf_reference_mhz"]
         profile_name = self.tone_profile_name("DDS", channel, freq)
@@ -1200,6 +1211,7 @@ class FactoryTest:
     def dds_function(self, folder, mixed):
         import numpy as np
 
+        folder = self.module_folder("DDS", folder)
         with self.bench("scope") as (apxi, instruments):
             scope = instruments["scope"]
             for label, card in self.rf_cards(apxi, "DDS"):
@@ -1281,6 +1293,7 @@ class FactoryTest:
     def ldc_range(self, folder):
         import numpy as np
 
+        folder = self.module_folder("LDC", folder)
         with self.bench("scope") as (apxi, instruments):
             card, scope = self.card(apxi, "ldc"), instruments["scope"]
             cfg = self.cfg["scope"]
@@ -1306,6 +1319,7 @@ class FactoryTest:
         return links, ", ".join(f"{dut} → 示波器 CH{sc}" for sc, dut in links.items())
 
     def ldc_ramp(self, folder):
+        folder = self.module_folder("LDC", folder)
         with self.bench("scope") as (apxi, instruments):
             card, scope = self.card(apxi, "ldc"), instruments["scope"]
             cfg = self.cfg["ldc_ramp"]
@@ -1321,6 +1335,7 @@ class FactoryTest:
         import numpy as np
         from matplotlib import pyplot as plt
 
+        folder = self.module_folder("LDC", folder)
         with self.bench("phase" if baseband else "dmm") as (apxi, instruments):
             card = self.card(apxi, "ldc")
             cfg = self.cfg["ldc_noise"]
@@ -1355,6 +1370,7 @@ class FactoryTest:
             self.record(path, vpp_v=vpp_v)
 
     def synchronized_outputs(self, folder, kind):
+        folder = self.module_folder(kind, folder)
         cfg = self.cfg["ldc_sync" if kind == "LDC" else "ttl_sync"]
         channels = cfg["channels"]
         with self.bench("scope") as (apxi, instruments):
@@ -1424,6 +1440,7 @@ class FactoryTest:
         from matplotlib import pyplot as plt
 
         # 隔离电阻须在 DUT 断电时测量，这一科目单独连接万用表。
+        folder = self.module_folder("TTL", folder)
         cfg = self.cfg["ttl_isolation"]
         self.ready(f"APXI 断电并解除外部接地回路。按图纸确认测试点：{cfg['test_points']}。接好 3458A Ω 输入。")
         instrument, identity = self.open_instrument("dmm")
@@ -1458,6 +1475,7 @@ class FactoryTest:
     def ttl_waveforms(self, folder, test):
         import numpy as np
 
+        folder = self.module_folder("TTL", folder)
         with self.bench("scope") as (apxi, instruments):
             card, scope = self.card(apxi, "ttl"), instruments["scope"]
             cfg = self.cfg[f"ttl_{test}"]
@@ -1529,6 +1547,7 @@ class FactoryTest:
         import numpy as np
         from matplotlib import pyplot as plt
 
+        folder = self.module_folder("ADC", folder)
         cfg = self.cfg["adc"]
         mapping = cfg["adc_to_ldc"]
         with self.bench() as (apxi, _):
@@ -1578,6 +1597,7 @@ class FactoryTest:
         from matplotlib import pyplot as plt
         from zwdx_apxi.cards.camera_image import swap_16bit_pairs_bytes
 
+        folder = self.module_folder("Camera", folder)
         cfg = self.cfg["camera"]
         with self.bench() as (apxi, _):
             camera = self.card(apxi, "camera")
@@ -1659,6 +1679,7 @@ class FactoryTest:
     def timer_clock(self, folder):
         import numpy as np
 
+        folder = self.module_folder("Timer", folder)
         cfg = self.cfg["timer_clock"]
         nominal_hz = cfg["nominal_hz"]
         first, second = self.cfg["scope"]["inputs"][:2]
