@@ -1001,35 +1001,39 @@ class FactoryTest:
 
     def dds_attenuation(self, folder):
         folder = self.module_folder("DDS", folder)
-        channel = self.cfg["dds_atten_channel"]
+        channels = self.rf_channels("DDS", self.cfg["dds_atten_channel"])
         freq = self.cfg["rf_reference_mhz"]
-        profile_name = self.tone_profile_name("DDS", channel, freq)
-        if profile_name is None:
-            raise ValueError(f"04 DDS CH{channel} 的 {freq:g} MHz 缺少单音量程，请选择 01 DDS 单音的报告频点")
+        profiles = {}
+        for channel in channels:
+            profile_name = self.tone_profile_name("DDS", channel, freq)
+            if profile_name is None:
+                raise ValueError(f"04 DDS CH{channel} 的 {freq:g} MHz 缺少单音量程，请选择 01 DDS 单音的报告频点")
+            profiles[channel] = profile_name
         with self.bench("fpl") as (apxi, instruments):
             for label, card in self.rf_cards(apxi, "DDS"):
                 card_folder = folder if card.name == self.cfg["cards"]["dds"] else f"{folder}/{label}"
                 analyzer = instruments["fpl"]
-                self.ready(f"{label}（{card.name}）CH{channel} → 频谱仪。")
-                saved = card.get_initialization()
-                if saved is None or len(saved.idelay) != 4 or len(saved.atten) != 4:
-                    raise RuntimeError("无法读取 DDS 原衰减和延时")
-                with self.output(card, "DDS"):
-                    self.program_rf(card, "DDS", [channel - 1], [tone(freq, self.cfg["rf_amplitude"])])
-                    apply(card.trigger)
-                    baseline = None
-                    try:
-                        for attenuation in self.cfg["dds_attenuation_db"]:
-                            values = list(saved.atten)
-                            values[channel - 1] = attenuation
-                            apply(card.set_initialization, saved.idelay, values, save=False)
-                            path = self.path(card_folder, f"CH{channel}_{attenuation:g}dB")
-                            power = self.narrow_spectrum(analyzer, freq, path, profile_name,
-                                                         output_attenuation_db=attenuation, baseline_dbm=baseline)
-                            if attenuation == 0:
-                                baseline = power
-                    finally:
-                        apply(card.set_initialization, saved.idelay, saved.atten, save=False)
+                for channel, profile_name in profiles.items():
+                    self.ready(f"{label}（{card.name}）CH{channel} → 频谱仪。")
+                    saved = card.get_initialization()
+                    if saved is None or len(saved.idelay) != 4 or len(saved.atten) != 4:
+                        raise RuntimeError("无法读取 DDS 原衰减和延时")
+                    with self.output(card, "DDS"):
+                        self.program_rf(card, "DDS", [channel - 1], [tone(freq, self.cfg["rf_amplitude"])])
+                        apply(card.trigger)
+                        baseline = None
+                        try:
+                            for attenuation in self.cfg["dds_attenuation_db"]:
+                                values = list(saved.atten)
+                                values[channel - 1] = attenuation
+                                apply(card.set_initialization, saved.idelay, values, save=False)
+                                path = self.path(card_folder, f"CH{channel}_{attenuation:g}dB")
+                                power = self.narrow_spectrum(analyzer, freq, path, profile_name,
+                                                             output_attenuation_db=attenuation, baseline_dbm=baseline)
+                                if attenuation == 0:
+                                    baseline = power
+                        finally:
+                            apply(card.set_initialization, saved.idelay, saved.atten, save=False)
 
     def noise_screenshot(self, analyzer, path, rbw_pct, corr, carrier_hz=None):
         cfg = self.cfg["noise"]
