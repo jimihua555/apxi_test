@@ -1219,7 +1219,7 @@ class FactoryTest:
         if missing:
             raise RuntimeError(f"Timer 未触发面板槽 {', '.join(missing)}：{reply}")
 
-    def dds_pulse_cursor_delta(self, scope, source, sample_step_s, start_s, stop_s):
+    def dds_pulse_cursor_delta(self, scope, source, sample_step_s, start_s, stop_s, scope_s_div):
         """在刚停住的波形上标出起止，读回 MDO34 的 Δt（秒）。"""
         cursor = scope.cursor
         cursor.set_function("WAVEform")
@@ -1234,7 +1234,7 @@ class FactoryTest:
         actual_stop_s = cursor.get_vbar_position(2)
         delta_s = abs(cursor.get_vbar_delta())
         self.check_scope(scope)
-        tolerance_s = max(sample_step_s, self.cfg["dds_pulses"]["scope_s_div"] / 100)
+        tolerance_s = max(sample_step_s, scope_s_div / 100)
         if not (abs(actual_start_s - start_s) <= tolerance_s
                 and abs(actual_stop_s - stop_s) <= tolerance_s
                 and delta_s > 0
@@ -1253,15 +1253,18 @@ class FactoryTest:
                 channel = self.cfg["dds_pulse_channel"]
                 source = self.cfg["scope"]["inputs"][0]
                 cfg = self.cfg["dds_pulses"]
+                output_channels = self.rf_channels("DDS", cfg.get("output_channels", (channel,)))
+                if channel not in output_channels:
+                    raise ValueError("接示波器的 DDS 通道须包含在序列输出通道中")
+                selected = [ch - 1 for ch in output_channels]
                 self.ready(f"{label}（{card.name}）CH{channel} → 示波器 CH{source}，50 Ω 终端。")
-                self.configure_scope(scope, {source: f"DDS CH{channel}"}, cfg["scope_s_div"], cfg["scope_v_div"], 50)
+                scope_s_div = cfg.get("mixed_scope_s_div", 200e-9) if mixed else cfg["scope_s_div"]
+                self.configure_scope(scope, {source: f"DDS CH{channel}"}, scope_s_div, cfg["scope_v_div"], 50)
                 with self.output(card, "DDS"):
-                    selected = [channel - 1]
                     if mixed:
                         timer = self.card(apxi, "timer")
                         sample_rate_hz = cfg["sample_rate_hz"]
-                        samples = cfg.get("wave_samples", 256)
-                        wave_duration_us = cfg.get("wave_duration_us", 0.3)
+                        samples = cfg.get("wave_samples", 2560)
                         if not 16 <= samples <= 524288 or samples % 16:
                             raise ValueError("AWG 波包样点数须为 16 至 524288 之间的 16 的倍数")
                         n = np.arange(samples)
@@ -1272,23 +1275,21 @@ class FactoryTest:
                         apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples,
                               delay_time=0, play_contine=False)
 
-                        # SDK 标准混合序列：首尾使用相同的 DDS 段。
-                        dds_mhz, dds_us = cfg.get("mixed_dds_mhz_us", (100, 0.3))
+                        dds_mhz, dds_us = cfg.get("mixed_dds_mhz_us", (100, 0.1))
                         dds_pulse = dict(type=0x00, start_freq=dds_mhz, end_freq=dds_mhz, freq_ramp_time=1000,
                                          freq_ramp_cnt=1024, start_amp=1, end_amp=1, amp_ramp_time=5000,
                                          amp_ramp_cnt=1024, phase=10, duration_time=dds_us)
-                        # 按台架参考驱动，下载用样点数，混合序列的地址用每 16 点一组。
-                        awg_pulse = dict(type=0xFF, wave_start_point=0, wave_end_point=samples // 16,
-                                         freq_ramp_time=1000, freq_ramp_cnt=1024,
-                                         start_amp=cfg["wave_amplitude"], end_amp=1, amp_ramp_time=5000,
-                                         amp_ramp_cnt=1024, phase=10, duration_time=wave_duration_us)
-                        params = [dds_pulse, awg_pulse, dds_pulse.copy()]
-                        apply(card.freqch_trigger_enable, selected)
-                        apply(card.config_sequence, selected, params_table=params, play_table=[0, 1, 2])
+                        awg_pulse = dict(type=0xFF, wave_start_point=0, wave_end_point=samples)
+                        silence = dict(dds_pulse, start_amp=0, end_amp=0, duration_time=0.2)
+                        params = [dds_pulse, awg_pulse, dds_pulse.copy(), silence]
                     else:
-                        amplitude = self.cfg["rf_amplitude"]
-                        params = [tone(f, amplitude, duration, phase_deg=10) for f, duration in cfg["segments_mhz_us"]]
-                        self.program_rf(card, "DDS", selected, params)
+                        params = [dict(tone(f, 1, duration, phase_deg=10), type=0x00, amp_ramp_cnt=1024, delay=0)
+                                  for f, duration in cfg["segments_mhz_us"]]
+                        apply(card.open, selected)
+                        apply(card.freqch_close, selected)
+                        apply(card.freqch_open, selected)
+                    apply(card.freqch_trigger_enable, selected)
+                    apply(card.config_sequence, selected, params_table=params, play_table=list(range(len(params))))
                     fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
                     scope_source = f"CH{source}"
                     self.scope_single(scope, scope_source, cfg["trigger_v"], fire)
@@ -1304,7 +1305,7 @@ class FactoryTest:
                         result = f"未测出时长（{error}）"
                     else:
                         sample_step_s = time_s[1] - time_s[0]
-                        delta_s = self.dds_pulse_cursor_delta(scope, scope_source, sample_step_s, start_s, stop_s)
+                        delta_s = self.dds_pulse_cursor_delta(scope, scope_source, sample_step_s, start_s, stop_s, scope_s_div)
                         measured_ns = delta_s * 1e9
                         target_ns = first_us * 1e3
                         result = f"设定 {target_ns:g} ns，实测 Δt ≈ {measured_ns:.1f} ns（差值 {measured_ns - target_ns:+.1f} ns）"
