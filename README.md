@@ -9,6 +9,7 @@
 ```json
 {
   "sdk_folder": "C:/lab/APXI-SDK",
+  "instrument_driver_folder": "C:/lab/AWG1000-TEST/src/instruments",
   "dmm_driver_folder": "C:/lab/AWG1000-TEST/notebooks/grpc_demo",
   "apxi_ip": "192.0.2.10",
   "visa_addresses": {
@@ -18,7 +19,7 @@
 }
 ```
 
-FPL1026 可使用 SCPI Socket。`visa_addresses.fpl` 填写 `TCPIP0::<频谱仪 IP>::5025::SOCKET`，改完后重新运行「导入」「接线与保存」「固定参数」「应用参数并查询板卡」。
+如果 APXI SDK 包含 `zwdx_apxi` 且仪器驱动另外存放，将 `instrument_driver_folder` 指向 `fpl1026_wrapper.py` 所在目录。FPL1026 可使用 SCPI Socket。`visa_addresses.fpl` 填写 `TCPIP0::<频谱仪 IP>::5025::SOCKET`，改完后重新运行「导入」「接线与保存」「固定参数」「应用参数并查询板卡」。
 
 ## 运行与换线
 
@@ -109,6 +110,12 @@ C014 的 AWG A 板 64、32 音示例图显示 10 Hz，代码按多音段落的 5
 - 在 VS Code 打开对应的 Git 工作目录，在资源管理器选中文件，再打开「时间线」。通过 Git 提交标题找对应版本，打开提交查看说明与差异。
 
 ## 变更记录
+
+### 2026-12-14 · Shell7 支持 SDK 2.1.6.3 与 DDS-Lite
+
+- 将仪器 Python 驱动目录设为独立的本机配置。现场使用 AWG1000-TEST 的 `src/instruments`，继续使用 SDK 2.1.6.3 的 DDS-Lite 接口。
+- DDS 单音截图及绘图按 SDK 板名选择 `dds_lite0`，复用 DDS 量程、单音配置、触发和输出清理。
+- 离线通过新 SDK 的请求验证 DDS-Lite 和标准 DDS 的单音流程。实际频谱截图待台架测量。
 
 ### 2026-12-10 · 替换 Shell12 的 DDS 和内置 AWG 驱动
 
