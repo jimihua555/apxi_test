@@ -111,6 +111,11 @@ C014 的 AWG A 板 64、32 音示例图显示 10 Hz，代码按多音段落的 5
 
 ## 变更记录
 
+### HDC 八通道输出
+
+- 在本地 Notebook 第 41 格追加独立输出代码。先运行 Shell1–4，再通过 factory.bench() 连接 hdc0，通道 0～7 从 0 V 升至 20 V，rise_time 为 100 μs，kt_value 为 0.1，duration_time 和 delay 均为 0。
+- 单元结束仅断开连接，未自动关闭输出。已离线模拟验证调用顺序与参数，未实机输出。
+
 ### 2026-12-14 · Shell7 支持 SDK 2.1.6.3 与 DDS-Lite
 
 - 将仪器 Python 驱动目录设为独立的本机配置。现场使用 AWG1000-TEST 的 `src/instruments`，继续使用 SDK 2.1.6.3 的 DDS-Lite 接口。
