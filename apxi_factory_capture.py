@@ -195,6 +195,26 @@ class FactoryTest:
         """用当前单元的参数创建本次测试，供同一 Notebook 中各科目独立运行。"""
         return type(self)(merge_settings(self.cfg, overrides))
 
+    def fpl_settings(self, rbw_hz, vbw_hz, reference_dbm, attenuation_db, *, profiles=None):
+        """只更新当前测试的 FPL 量程。带宽留空时分别保留每个量程的原值。"""
+        from math import isfinite
+
+        changes = dict(reference_dbm=reference_dbm, attenuation_db=attenuation_db)
+        for key, value in (("rbw_hz", rbw_hz), ("vbw_hz", vbw_hz)):
+            if value is not None:
+                changes[key] = value
+        for key, value in changes.items():
+            if type(value) not in (int, float) or not isfinite(value):
+                raise ValueError(f"频谱仪 {key} 请填有限数值")
+        if changes.get("rbw_hz", 1) <= 0 or changes.get("vbw_hz", 1) <= 0 or attenuation_db < 0:
+            raise ValueError("RBW 和 VBW 须大于 0 Hz，频谱仪输入衰减不能为负数")
+
+        updated = {}
+        for name, profile in self.cfg["spectrum"]["profiles"].items():
+            local = (profiles or {}).get(name, {})
+            updated[name] = {**profile, **local, **changes}
+        return dict(profiles=updated, reference_dbm=reference_dbm, attenuation_db=attenuation_db)
+
     @contextmanager
     def bench(self, *instruments):
         from zwdx_apxi import APXI
