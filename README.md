@@ -111,6 +111,10 @@ C014 的 AWG A 板 64、32 音示例图显示 10 Hz，代码按多音段落的 5
 
 ## 变更记录
 
+### Shell41 HDC 通道编号修正
+
+- 面板 CH1～CH8 转换为 SDK 索引 0～7。开启、序列配置或触发使能返回参数错误或警告时停止，避免继续触发。已离线模拟验证，rc=-22 是否消失待实机确认。
+
 ### HDC 八通道输出
 
 - 在本地 Notebook 第 41 格追加独立输出代码。先运行 Shell1–4，再通过 factory.bench() 连接 hdc0，通道 0～7 从 0 V 升至 20 V，rise_time 为 100 μs，kt_value 为 0.1，duration_time 和 delay 均为 0。
