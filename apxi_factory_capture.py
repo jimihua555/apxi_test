@@ -277,7 +277,7 @@ class FactoryTest:
             raise ValueError(f"找不到 {key} 板卡 {name}，请核对固定参数与板卡清单")
         return apxi.cards[name]
 
-    def rf_cards(self, apxi, kind, *, board_names=None, single_tone_card_name=None, allow_dds_lite=False):
+    def rf_cards(self, apxi, kind, *, board_names=None, single_tone_card_name=None):
         from zwdx_apxi.device import CARD_TYPES
 
         if kind == "DDS":
@@ -298,7 +298,7 @@ class FactoryTest:
                 or len(set(selected)) != len(selected)):
             raise ValueError(f"{kind} 板卡请填写一个 SDK 板名或不重复的板卡名列表")
 
-        card_types = ("dds", "dds_lite") if kind == "DDS" and allow_dds_lite else (kind.lower(),)
+        card_types = ("dds", "dds_lite") if kind == "DDS" else (kind.lower(),)
         connected = {name: card for name, card in apxi.cards.items()
                      if CARD_TYPES.get(card.card_type, ("",))[0] in card_types}
         missing = [name for name in selected if name not in connected]
@@ -691,11 +691,9 @@ class FactoryTest:
             self.require_spectrum_settings("isolation")
         unavailable = []
         channels = self.rf_channels(kind, channels)
-        allow_dds_lite = item in ("tone", "tone_screenshots", "tone_plots")
         with self.bench("phase" if item == "phase" else "fpl") as (apxi, instruments):
             for label, card in self.rf_cards(apxi, kind, board_names=board_names,
-                                             single_tone_card_name=single_tone_card_name,
-                                             allow_dds_lite=allow_dds_lite):
+                                             single_tone_card_name=single_tone_card_name):
                 try:
                     self._rf_card_items(kind, item, f"{folder}/{label}", label, card, instruments,
                                         channels, single_tone, isolation_steps, zero_channels)
