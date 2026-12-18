@@ -198,6 +198,46 @@ def dds_sequence(cfg, mixed):
     return params, np.concatenate(waves) if waves else None
 
 
+def mixed_timing(params, sample_rate_hz):
+    """返回序列总时长和每个 AWG 之后首个非零 DDS 段的预期位置，单位秒。"""
+    elapsed = 0.0
+    after_awg = False
+    windows = []
+    for index, row in enumerate(params, 1):
+        if row["type"] == 0xFF:
+            elapsed += (row["wave_end_point"] - row["wave_start_point"]) / sample_rate_hz
+            after_awg = True
+        else:
+            duration = row["duration_time"] * 1e-6
+            if after_awg and row["start_amp"]:
+                windows.append((index, elapsed, duration, row["start_freq"]))
+                after_awg = False
+            elapsed += duration
+    return elapsed, windows
+
+
+def report_post_awg(time_s, voltage_v, windows, origin_s):
+    """检查预期 DDS 段中部的载波，避免把高斯波包的边沿当成后续输出。"""
+    import numpy as np
+
+    for index, offset, duration, mhz in windows:
+        start = origin_s + offset
+        label = f"序列第 {index} 段（AWG 后的 DDS） · {mhz:g} MHz · 预计 {offset*1e6:.3f}～{(offset+duration)*1e6:.3f} µs"
+        mask = (time_s >= start + duration * 0.2) & (time_s <= start + duration * 0.8)
+        t = time_s[mask]
+        if len(t) < 12 or t[-1] - t[0] < 0.5 * duration or mhz * 1e6 * (t[-1] - t[0]) < 2:
+            print(f"{label} · 采样窗口或周期数不足，无法判断")
+            continue
+        v = voltage_v[mask]
+        phase = 2 * np.pi * mhz * 1e6 * (t - t[0])
+        basis = np.column_stack((np.sin(phase), np.cos(phase), np.ones_like(t)))
+        fit = np.linalg.lstsq(basis, v, rcond=None)[0]
+        peak = np.hypot(fit[0], fit[1])
+        residual = np.std(v - basis @ fit)
+        status = "检测到载波" if peak > max(0.05, 2 * residual) else "未确认载波，请核对波形和板卡时序"
+        print(f"{label} · 拟合峰值 {peak:.3f} V · {status}")
+
+
 def dds_pulse_edges(time_s, voltage_v, carrier_hz, trigger_v):
     """从同一次采样找首段载波的起止，用于放置示波器时间游标。"""
     import numpy as np
@@ -1385,13 +1425,30 @@ class FactoryTest:
         return delta_s
 
     def dds_function(self, folder, mixed):
-        cfg = self.cfg["dds_pulses"]
-        params, wave = dds_sequence(cfg, mixed)
+        from zwdx_apxi.device import CARD_TYPES
+
         folder = self.module_folder("DDS", folder)
         with self.bench("scope") as (apxi, instruments):
             scope = instruments.get("scope")
             for label, card in self.rf_cards(apxi, "DDS"):
                 card_folder = folder if card.name == self.cfg["cards"]["dds"] else f"{folder}/{label}"
+                cfg = self.cfg["dds_pulses"]
+                board_type = CARD_TYPES[card.card_type][0]
+                if mixed:
+                    # 第 142 格的 DDS-Lite 序列按真实样点寻址，下载和播放均不手动除以 8。
+                    cfg = cfg.copy()
+                    if board_type == "dds_lite":
+                        cfg["sample_rate_hz"] = 1e9
+                    if cfg.get("mixed_sequence") is not None:
+                        cfg["mixed_sequence"] = [
+                            row[board_type] if isinstance(row, dict) else row for row in cfg["mixed_sequence"]
+                        ]
+                params, wave = dds_sequence(cfg, mixed)
+                windows = []
+                if mixed:
+                    total_s, windows = mixed_timing(params, cfg["sample_rate_hz"])
+                    print(f"{card.name} · {cfg['sample_rate_hz']/1e9:g} GS/s · "
+                          f"AWG {len(wave) if wave is not None else 0} 点 · 序列总长 {total_s*1e6:.3f} µs")
                 channel = self.cfg["dds_pulse_channel"]
                 source = self.cfg["scope"]["inputs"][0]
                 output_channels = self.rf_channels("DDS", cfg.get("output_channels", (channel,)))
@@ -1401,6 +1458,16 @@ class FactoryTest:
                 if not self.commands_only:
                     self.ready(f"{label}（{card.name}）CH{channel} → 示波器 CH{source}，50 Ω 终端。")
                     scope_s_div = cfg.get("mixed_scope_s_div", 200e-9) if mixed else cfg["scope_s_div"]
+                    if mixed and board_type == "dds_lite":
+                        available_div = 10 * (1 - self.cfg["scope"]["trigger_position_pct"] / 100)
+                        if available_div <= 0 or scope_s_div <= 0:
+                            raise ValueError("请检查时基和触发位置")
+                        required = total_s * 1.05 / available_div
+                        if required > scope_s_div:
+                            from math import floor, log10
+                            unit = 10 ** floor(log10(required))
+                            scope_s_div = next(x * unit for x in (1, 2, 5, 10) if x * unit >= required)
+                        print(f"示波器时基 {scope_s_div * 1e9:g} ns/格")
                     self.configure_scope(scope, {source: f"DDS CH{channel}"}, scope_s_div, cfg["scope_v_div"], 50)
                 with self.output(card, "DDS"):
                     if mixed:
@@ -1410,6 +1477,10 @@ class FactoryTest:
                         apply(card.freqch_close, selected)
                     apply(card.freqch_open, selected)
                     if wave is not None:
+                        if board_type == "dds_lite" and len(wave) < 524288:
+                            import numpy as np
+                            # 台架对照：只补零覆盖下载区末尾，避免残留包络。播放表仍使用有效点地址。
+                            wave = np.pad(wave, (0, min(len(wave), 524288 - len(wave))))
                         apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=len(wave),
                               delay_time=0, play_contine=False)
                     apply(card.freqch_trigger_enable, selected)
@@ -1440,11 +1511,13 @@ class FactoryTest:
                         continue
                     first_mhz = params[0]["start_freq"]
                     first_us = params[0]["duration_time"]
+                    origin_s = 0.0  # 首段边界未识别时以示波器触发点估算
                     try:
                         start_s, stop_s = dds_pulse_edges(time_s, voltage_v, first_mhz * 1e6, cfg["trigger_v"])
                     except ValueError as error:
                         result = f"未测出时长（{error}）"
                     else:
+                        origin_s = start_s
                         sample_step_s = time_s[1] - time_s[0]
                         delta_s = self.dds_pulse_cursor_delta(scope, scope_source, sample_step_s, start_s, stop_s, scope_s_div)
                         measured_ns = delta_s * 1e9
@@ -1452,6 +1525,8 @@ class FactoryTest:
                         result = f"设定 {target_ns:g} ns，实测 Δt ≈ {measured_ns:.1f} ns（差值 {measured_ns - target_ns:+.1f} ns）"
                     self.scope_screenshot(scope, path)
                     print(f"{folder} CH{channel} · {first_mhz:g} MHz · {result}")
+                    if windows:
+                        report_post_awg(time_s, voltage_v, windows, origin_s)
 
     @staticmethod
     def program_ldc(card, channels, segments):
