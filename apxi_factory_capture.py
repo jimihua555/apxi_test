@@ -131,6 +131,73 @@ def rising_edges(time_s, voltage_v, threshold_v):
     return time_s[indices] + fraction * (time_s[indices + 1] - time_s[indices])
 
 
+def dds_sequence(cfg, mixed):
+    """按行生成参数表。所有 AWG 片段拼成一次下载，地址以实际样点为单位。"""
+    import numpy as np
+
+    if mixed:
+        rows = cfg.get("mixed_sequence")
+        if rows is None:  # 兼容原来的合并测试单元
+            pulse = ("DDS", *cfg.get("mixed_dds_mhz_us", (100, 0.1)))
+            rows = [pulse, ("GAUSS", cfg["wave_frequency_mhz"], cfg.get("wave_samples", 2560)),
+                    pulse, ("ZERO", 0.2)]
+    else:
+        rows = [("DDS", *pair) for pair in cfg["segments_mhz_us"]]
+    if not 1 <= len(rows) <= 4096:
+        raise ValueError("序列请填写 1～4096 段")
+
+    params, waves = [], []
+    offset = 0
+    last_mhz = 100
+    for index, row in enumerate(rows, 1):
+        where = f"序列第 {index} 段"
+        if not isinstance(row, (tuple, list)) or not row:
+            raise ValueError(f"{where} 请按示例填写波形类型和参数")
+        kind = row[0]
+        if kind in ("DDS", "ZERO"):
+            if kind == "DDS" and len(row) == 3:
+                _, last_mhz, duration = row
+                if not 0 < last_mhz <= 1000:
+                    raise ValueError(f"{where} DDS 频率须大于 0 且不超过 1000 MHz")
+            elif kind == "ZERO" and len(row) == 2:
+                duration = row[1]
+            else:
+                raise ValueError(f"{where} DDS 需填频率和时长，ZERO 只填时长")
+            if not 0 < duration < float("inf"):
+                raise ValueError(f"{where} 时长须为正数，单位 µs")
+            segment = dict(tone(last_mhz, int(kind == "DDS"), duration, phase_deg=10),
+                           type=0x00, amp_ramp_cnt=1024, delay=0)
+            if mixed:
+                segment.update(freq_ramp_time=1000, amp_ramp_time=5000)
+            params.append(segment)
+            continue
+
+        if kind == "GAUSS" and len(row) == 3:
+            _, carrier, samples = row
+            rate = cfg["sample_rate_hz"]
+            if not 0 < carrier * 1e6 < rate / 2:
+                raise ValueError(f"{where} 高斯载波须大于 0 且小于采样率的一半")
+        elif kind == "AWG" and len(row) == 2:
+            wave = np.asarray(row[1])
+            if wave.ndim != 1 or wave.dtype.kind not in "iuf":
+                raise ValueError(f"{where} AWG 请提供一维实数采样数组")
+            samples = len(wave)
+        else:
+            raise ValueError(f"{where} 请使用 DDS、GAUSS、AWG 或 ZERO，并核对参数数量")
+        if type(samples) is not int or samples < 16 or samples % 16 or offset + samples > 524288:
+            raise ValueError(f"{where} 样点数须为 16 的正整数倍，AWG 总计不得超过 524288 点")
+        if kind == "GAUSS":
+            n = np.arange(samples)
+            wave = (np.exp(-0.5 * ((n - samples / 2) / (samples / 10)) ** 2)
+                    * np.sin(2 * np.pi * carrier * 1e6 * n / rate))
+        if not np.isfinite(wave).all() or wave.min() < -1 or wave.max() > 1:
+            raise ValueError(f"{where} 采样值须为 [-1, 1] 内的有限数值")
+        waves.append(wave)
+        params.append(dict(type=0xFF, wave_start_point=offset, wave_end_point=offset + samples))
+        offset += samples
+    return params, np.concatenate(waves) if waves else None
+
+
 def dds_pulse_edges(time_s, voltage_v, carrier_hz, trigger_v):
     """从同一次采样找首段载波的起止，用于放置示波器时间游标。"""
     import numpy as np
@@ -1318,8 +1385,8 @@ class FactoryTest:
         return delta_s
 
     def dds_function(self, folder, mixed):
-        import numpy as np
-
+        cfg = self.cfg["dds_pulses"]
+        params, wave = dds_sequence(cfg, mixed)
         folder = self.module_folder("DDS", folder)
         with self.bench("scope") as (apxi, instruments):
             scope = instruments.get("scope")
@@ -1327,7 +1394,6 @@ class FactoryTest:
                 card_folder = folder if card.name == self.cfg["cards"]["dds"] else f"{folder}/{label}"
                 channel = self.cfg["dds_pulse_channel"]
                 source = self.cfg["scope"]["inputs"][0]
-                cfg = self.cfg["dds_pulses"]
                 output_channels = self.rf_channels("DDS", cfg.get("output_channels", (channel,)))
                 if not self.commands_only and channel not in output_channels:
                     raise ValueError("接示波器的 DDS 通道须包含在序列输出通道中")
@@ -1339,46 +1405,41 @@ class FactoryTest:
                 with self.output(card, "DDS"):
                     if mixed:
                         timer = self.card(apxi, "timer")
-                        sample_rate_hz = cfg["sample_rate_hz"]
-                        samples = cfg.get("wave_samples", 2560)
-                        if not 16 <= samples <= 524288 or samples % 16:
-                            raise ValueError("AWG 波包样点数须为 16 至 524288 之间的 16 的倍数")
-                        n = np.arange(samples)
-                        wave = (np.exp(-0.5 * ((n - samples / 2) / (samples / 10)) ** 2)
-                                * np.sin(2 * np.pi * cfg["wave_frequency_mhz"] * 1e6 * n / sample_rate_hz))
-                        apply(card.open, selected)
-                        apply(card.freqch_open, selected)
-                        apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=samples,
-                              delay_time=0, play_contine=False)
-
-                        dds_mhz, dds_us = cfg.get("mixed_dds_mhz_us", (100, 0.1))
-                        dds_pulse = dict(type=0x00, start_freq=dds_mhz, end_freq=dds_mhz, freq_ramp_time=1000,
-                                         freq_ramp_cnt=1024, start_amp=1, end_amp=1, amp_ramp_time=5000,
-                                         amp_ramp_cnt=1024, phase=10, duration_time=dds_us)
-                        awg_pulse = dict(type=0xFF, wave_start_point=0, wave_end_point=samples)
-                        silence = dict(dds_pulse, start_amp=0, end_amp=0, duration_time=0.2)
-                        params = [dds_pulse, awg_pulse, dds_pulse.copy(), silence]
-                    else:
-                        params = [dict(tone(f, 1, duration, phase_deg=10), type=0x00, amp_ramp_cnt=1024, delay=0)
-                                  for f, duration in cfg["segments_mhz_us"]]
-                        apply(card.open, selected)
+                    apply(card.open, selected)
+                    if wave is None:
                         apply(card.freqch_close, selected)
-                        apply(card.freqch_open, selected)
+                    apply(card.freqch_open, selected)
+                    if wave is not None:
+                        apply(card.config_awg, selected, wave, wave_start_point=0, wave_end_point=len(wave),
+                              delay_time=0, play_contine=False)
                     apply(card.freqch_trigger_enable, selected)
                     apply(card.config_sequence, selected, params_table=params, play_table=list(range(len(params))))
                     fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
                     if self.commands_only:
                         fire()
-                        self.manual_point(card, f"{'DDS + AWG 混合序列' if mixed else 'DDS 三段序列'} · CH {output_channels}")
+                        self.manual_point(card, f"{'DDS 内置 AWG 序列' if mixed else 'DDS 序列'} · {len(params)} 段 · CH {output_channels}")
                         continue
                     scope_source = f"CH{source}"
                     self.scope_single(scope, scope_source, cfg["trigger_v"], fire)
+                    if params[0].get("start_amp"):
+                        time_s, voltage_v = self.scope_waveform(scope, scope_source)
+                    if mixed:
+                        types = ["AWG" if row["type"] == 0xFF else "DDS" if row["start_amp"] else "ZERO"
+                                 for row in params]
+                        name = ("DDS1_AWG1_DDS2" if types == ["DDS", "AWG", "DDS", "ZERO"]
+                                else "_".join(types))
+                    else:
+                        name = "_".join(f"{row['start_freq']:g}MHz_{row['duration_time'] * 1000:g}ns"
+                                        for row in params)
+                    if len(name) > 100:
+                        name = f"序列_{len(params)}段"
+                    path = self.path(card_folder, f"CH{channel}_{name}")
+                    if not params[0].get("start_amp"):
+                        self.scope_screenshot(scope, path)
+                        print(f"{folder} CH{channel} · 首段为 AWG 或静默，跳过 DDS 时长测量")
+                        continue
                     first_mhz = params[0]["start_freq"]
                     first_us = params[0]["duration_time"]
-                    time_s, voltage_v = self.scope_waveform(scope, scope_source)
-                    name = "DDS1_AWG1_DDS2" if mixed else "_".join(
-                        f"{row['start_freq']:g}MHz_{row['duration_time'] * 1000:g}ns" for row in params)
-                    path = self.path(card_folder, f"CH{channel}_{name}")
                     try:
                         start_s, stop_s = dds_pulse_edges(time_s, voltage_v, first_mhz * 1e6, cfg["trigger_v"])
                     except ValueError as error:
