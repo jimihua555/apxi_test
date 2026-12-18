@@ -223,6 +223,10 @@ class FactoryTest:
     def bench(self, *instruments):
         from zwdx_apxi import APXI
 
+        # 仅下发模式只建立机箱连接，任何测量仪器均不打开。
+        if self.commands_only:
+            instruments = ()
+
         with ExitStack() as stack:
             stack.enter_context(warnings.catch_warnings())
             warnings.filterwarnings("ignore", message=r"^physical channel [0-9]+ is closed; skipped$",
@@ -721,8 +725,7 @@ class FactoryTest:
             self.require_spectrum_settings("isolation")
         unavailable = []
         channels = self.rf_channels(kind, channels)
-        receivers = () if self.commands_only else ("phase" if item == "phase" else "fpl",)
-        with self.bench(*receivers) as (apxi, instruments):
+        with self.bench("phase" if item == "phase" else "fpl") as (apxi, instruments):
             for label, card in self.rf_cards(apxi, kind, board_names=board_names,
                                              single_tone_card_name=single_tone_card_name):
                 try:
@@ -1077,8 +1080,7 @@ class FactoryTest:
             if profile_name is None and not self.commands_only:
                 raise ValueError(f"04 DDS CH{channel} 的 {freq:g} MHz 缺少单音量程，请选择 01 DDS 单音的报告频点")
             profiles[channel] = profile_name
-        receivers = () if self.commands_only else ("fpl",)
-        with self.bench(*receivers) as (apxi, instruments):
+        with self.bench("fpl") as (apxi, instruments):
             for label, card in self.rf_cards(apxi, "DDS"):
                 card_folder = folder if card.name == self.cfg["cards"]["dds"] else f"{folder}/{label}"
                 analyzer = instruments.get("fpl")
@@ -1320,19 +1322,20 @@ class FactoryTest:
 
         folder = self.module_folder("DDS", folder)
         with self.bench("scope") as (apxi, instruments):
-            scope = instruments["scope"]
+            scope = instruments.get("scope")
             for label, card in self.rf_cards(apxi, "DDS"):
                 card_folder = folder if card.name == self.cfg["cards"]["dds"] else f"{folder}/{label}"
                 channel = self.cfg["dds_pulse_channel"]
                 source = self.cfg["scope"]["inputs"][0]
                 cfg = self.cfg["dds_pulses"]
                 output_channels = self.rf_channels("DDS", cfg.get("output_channels", (channel,)))
-                if channel not in output_channels:
+                if not self.commands_only and channel not in output_channels:
                     raise ValueError("接示波器的 DDS 通道须包含在序列输出通道中")
                 selected = [ch - 1 for ch in output_channels]
-                self.ready(f"{label}（{card.name}）CH{channel} → 示波器 CH{source}，50 Ω 终端。")
-                scope_s_div = cfg.get("mixed_scope_s_div", 200e-9) if mixed else cfg["scope_s_div"]
-                self.configure_scope(scope, {source: f"DDS CH{channel}"}, scope_s_div, cfg["scope_v_div"], 50)
+                if not self.commands_only:
+                    self.ready(f"{label}（{card.name}）CH{channel} → 示波器 CH{source}，50 Ω 终端。")
+                    scope_s_div = cfg.get("mixed_scope_s_div", 200e-9) if mixed else cfg["scope_s_div"]
+                    self.configure_scope(scope, {source: f"DDS CH{channel}"}, scope_s_div, cfg["scope_v_div"], 50)
                 with self.output(card, "DDS"):
                     if mixed:
                         timer = self.card(apxi, "timer")
@@ -1364,6 +1367,10 @@ class FactoryTest:
                     apply(card.freqch_trigger_enable, selected)
                     apply(card.config_sequence, selected, params_table=params, play_table=list(range(len(params))))
                     fire = (lambda: self.fire_timer(timer, card)) if mixed else (lambda: apply(card.trigger))
+                    if self.commands_only:
+                        fire()
+                        self.manual_point(card, f"{'DDS + AWG 混合序列' if mixed else 'DDS 三段序列'} · CH {output_channels}")
+                        continue
                     scope_source = f"CH{source}"
                     self.scope_single(scope, scope_source, cfg["trigger_v"], fire)
                     first_mhz = params[0]["start_freq"]
@@ -1403,16 +1410,20 @@ class FactoryTest:
 
         folder = self.module_folder("LDC", folder)
         with self.bench("scope") as (apxi, instruments):
-            card, scope = self.card(apxi, "ldc"), instruments["scope"]
+            card, scope = self.card(apxi, "ldc"), instruments.get("scope")
             cfg = self.cfg["scope"]
             source = cfg["inputs"][0]
             for channel in self.cfg["ldc_channels"]:
-                self.ready(f"LDC CH{channel} → 示波器 CH{source}，高阻。")
-                self.configure_scope(scope, {source: f"LDC CH{channel}"}, cfg["dc_s_div"], cfg["dc_v_div"])
-                scope.measure.configure(1, "MEAN", f"CH{source}")
+                if not self.commands_only:
+                    self.ready(f"LDC CH{channel} → 示波器 CH{source}，高阻。")
+                    self.configure_scope(scope, {source: f"LDC CH{channel}"}, cfg["dc_s_div"], cfg["dc_v_div"])
+                    scope.measure.configure(1, "MEAN", f"CH{source}")
                 with self.output(card, "LDC"):
                     for voltage in self.cfg["ldc_test_voltages"]:
                         self.ldc_dc(card, [channel], voltage)
+                        if self.commands_only:
+                            self.manual_point(card, f"CH{channel} · {voltage:+g} V")
+                            continue
                         self.scope_continuous(scope)
                         _, values = self.scope_waveform(scope, f"CH{source}")
                         path = self.path(folder, f"CH{channel}_{voltage:+g}V")
@@ -1429,25 +1440,29 @@ class FactoryTest:
     def ldc_ramp(self, folder):
         folder = self.module_folder("LDC", folder)
         with self.bench("scope") as (apxi, instruments):
-            card, scope = self.card(apxi, "ldc"), instruments["scope"]
+            card, scope = self.card(apxi, "ldc"), instruments.get("scope")
             cfg = self.cfg["ldc_ramp"]
-            inputs, description = self.scope_connections("LDC", cfg["channels"])
-            self.ready(description + "。各路高阻输入。")
-            scope_v_div = self.cfg["scope"]["dc_v_div"]
-            spacing_div = cfg.get("scope_spacing_v", 0) / scope_v_div
-            center_index = (len(inputs) - 1) / 2
-            positions_div = {scope_input: (center_index - index) * spacing_div
-                             for index, scope_input in enumerate(inputs)}
-            self.configure_scope(scope, inputs, cfg["scope_s_div"], scope_v_div,
-                                 positions_div=positions_div)
+            if not self.commands_only:
+                inputs, description = self.scope_connections("LDC", cfg["channels"])
+                self.ready(description + "。各路高阻输入。")
+                scope_v_div = self.cfg["scope"]["dc_v_div"]
+                spacing_div = cfg.get("scope_spacing_v", 0) / scope_v_div
+                center_index = (len(inputs) - 1) / 2
+                positions_div = {scope_input: (center_index - index) * spacing_div
+                                 for index, scope_input in enumerate(inputs)}
+                self.configure_scope(scope, inputs, cfg["scope_s_div"], scope_v_div,
+                                     positions_div=positions_div)
             with self.output(card, "LDC"):
                 self.program_ldc(card, cfg["channels"], [ldc_segment(*segment) for segment in cfg["segments"]])
+                if self.commands_only:
+                    apply(card.trigger)
+                    self.manual_point(card, f"Ramp · CH {cfg['channels']}")
+                    return
                 self.scope_single(scope, f"CH{next(iter(inputs))}", cfg["trigger_v"], lambda: apply(card.trigger))
                 self.scope_screenshot(scope, self.path(folder, "线性和指数Ramp_" + "_".join(f"CH{ch}" for ch in cfg["channels"])))
 
     def ldc_noise(self, folder, baseband):
         import numpy as np
-        from matplotlib import pyplot as plt
 
         folder = self.module_folder("LDC", folder)
         with self.bench("phase" if baseband else "dmm") as (apxi, instruments):
@@ -1455,23 +1470,32 @@ class FactoryTest:
             cfg = self.cfg["ldc_noise"]
             if baseband:
                 for channel in cfg["baseband_channels"]:
-                    self.ready(f"LDC CH{channel} → 相噪仪基带 ABB 输入，确认零伏量程和终端。")
+                    if not self.commands_only:
+                        self.ready(f"LDC CH{channel} → 相噪仪基带 ABB 输入，确认零伏量程和终端。")
                     with self.output(card, "LDC"):
                         self.ldc_dc(card, [channel], 0)
+                        if self.commands_only:
+                            self.manual_point(card, f"CH{channel} · 0 V")
+                            continue
                         for rbw, corr in self.cfg["noise_modes"]:
                             path = self.path(folder, f"CH{channel}_0V_RBW{rbw:g}pct_CORR{corr}")
                             self.noise_screenshot(instruments["phase"], path, rbw, corr)
                 return
             channel = cfg["time_channel"]
-            self.ready(f"LDC CH{channel} → 3458A DCV 输入，确认有效校准和量程。")
+            if not self.commands_only:
+                self.ready(f"LDC CH{channel} → 3458A DCV 输入，确认有效校准和量程。")
             with self.output(card, "LDC"):
                 self.ldc_dc(card, [channel], cfg["time_voltage_v"])
+                if self.commands_only:
+                    self.manual_point(card, f"CH{channel} · {cfg['time_voltage_v']:+g} V")
+                    return
                 raw = instruments["dmm"].contRead("DIG", cfg["nplc"], cfg["samples"], cfg["dmm_range_v"])
             data = [float(value) for value in re.split(r"[,\s]+", raw.strip()) if value]
             if len(data) != cfg["samples"] or not np.isfinite(data).all() or max(map(abs, data)) > cfg["dmm_range_v"] * 1.2:
                 raise RuntimeError("3458A 样本数量不符、溢出或读数无效")
             path = self.path(folder, f"CH{channel}_{cfg['nplc']:g}PLC_{cfg['samples']}点")
             mean_v, vpp_v = np.mean(data), float(np.ptp(data))
+            from matplotlib import pyplot as plt
             fig, ax = plt.subplots(figsize=(9, 4), layout="constrained")
             try:
                 ax.plot(range(1, len(data) + 1), (data - mean_v) * 1e6)
@@ -1505,37 +1529,39 @@ class FactoryTest:
         cfg = self.cfg["ldc_sync" if kind == "LDC" else "ttl_sync"]
         channels = cfg["channels"]
         with self.bench("scope") as (apxi, instruments):
-            card, timer, scope = self.card(apxi, kind.lower()), self.card(apxi, "timer"), instruments["scope"]
-            links, description = self.scope_connections(kind, channels)
+            card, timer, scope = self.card(apxi, kind.lower()), self.card(apxi, "timer"), instruments.get("scope")
             monitor_slot = cfg.get("monitor_slot") if kind == "LDC" else None
             monitor_input = cfg.get("monitor_scope_input") if kind == "LDC" else None
             if monitor_slot is not None and (type(monitor_slot) is not int or monitor_slot not in range(2, 19)
                                              or monitor_slot in (10, card.slot)):
                 raise ValueError(f"Timer 监视槽须填 2–18，跳过槽 10 和 LDC 实际槽 {card.slot}")
-            display_links = links.copy()
-            input_terminations = {}
-            trigger_input = next(iter(links))
-            if monitor_input is not None:
-                if (monitor_slot is None or type(monitor_input) is not int or monitor_input not in range(1, 5)
-                        or monitor_input in links):
-                    raise ValueError("Timer 监视线须有监视槽，并接到独立的示波器 CH1–CH4")
-                display_links[monitor_input] = "Timer Trigger"
-                input_terminations[monitor_input] = cfg.get("monitor_termination_ohm", 1e6)
-                description += (f"，Timer 监视输出 → 示波器 CH{monitor_input}"
-                                f"（{input_terminations[monitor_input]:g} Ω）")
-                trigger_input = monitor_input
+            if not self.commands_only:
+                links, description = self.scope_connections(kind, channels)
+                display_links = links.copy()
+                input_terminations = {}
+                trigger_input = next(iter(links))
+                if monitor_input is not None:
+                    if (monitor_slot is None or type(monitor_input) is not int or monitor_input not in range(1, 5)
+                            or monitor_input in links):
+                        raise ValueError("Timer 监视线须有监视槽，并接到独立的示波器 CH1–CH4")
+                    display_links[monitor_input] = "Timer Trigger"
+                    input_terminations[monitor_input] = cfg.get("monitor_termination_ohm", 1e6)
+                    description += (f"，Timer 监视输出 → 示波器 CH{monitor_input}"
+                                    f"（{input_terminations[monitor_input]:g} Ω）")
+                    trigger_input = monitor_input
             loads = (cfg["voltage_and_termination"] if kind == "TTL"
                      else [(None, cfg.get("termination_ohm", 1e6))])
             for voltage, termination in loads:
                 voltage_label = f"{voltage:g}V_" if voltage is not None else ""
                 slots_text = str(card.slot) if monitor_slot is None else f"{monitor_slot}、{card.slot}"
-                self.ready(f"{description}。{voltage_label.replace('_', ' ')}终端 {termination:g} Ω，Timer 触发面板槽 {slots_text}。")
-                scale_v = cfg["scope_v_div_by_load"][termination] if "scope_v_div_by_load" in cfg else cfg["scope_v_div"]
-                edge_v = cfg["trigger_v_by_load"][termination] if "trigger_v_by_load" in cfg else cfg["trigger_v"]
-                scope_trigger_v = cfg["monitor_trigger_v"] if monitor_input is not None else edge_v
-                positions_div = self.sync_positions_div(display_links, monitor_input, cfg, scale_v)
-                self.configure_scope(scope, display_links, cfg["scope_s_div"], scale_v, termination,
-                                     positions_div=positions_div, input_terminations=input_terminations)
+                if not self.commands_only:
+                    self.ready(f"{description}。{voltage_label.replace('_', ' ')}终端 {termination:g} Ω，Timer 触发面板槽 {slots_text}。")
+                    scale_v = cfg["scope_v_div_by_load"][termination] if "scope_v_div_by_load" in cfg else cfg["scope_v_div"]
+                    edge_v = cfg["trigger_v_by_load"][termination] if "trigger_v_by_load" in cfg else cfg["trigger_v"]
+                    scope_trigger_v = cfg["monitor_trigger_v"] if monitor_input is not None else edge_v
+                    positions_div = self.sync_positions_div(display_links, monitor_input, cfg, scale_v)
+                    self.configure_scope(scope, display_links, cfg["scope_s_div"], scale_v, termination,
+                                         positions_div=positions_div, input_terminations=input_terminations)
                 with self.timer_monitor_route(timer, monitor_slot), self.output(card, kind):
                     if kind == "LDC":
                         segments = [ldc_segment(*segment) for segment in cfg["segments"]]
@@ -1543,6 +1569,10 @@ class FactoryTest:
                     else:
                         self.program_ttl(card, channels, voltage, cfg["width_ns"], cfg["pulses"])
                     for attempt in range(1, cfg["shots"] + 1):
+                        if self.commands_only:
+                            self.fire_timer(timer, card, monitor_slot)
+                            self.manual_point(card, f"{voltage_label}CH {channels} · 同步触发槽 {slots_text} · 第 {attempt} 次")
+                            continue
                         self.scope_single(scope, f"CH{trigger_input}", scope_trigger_v,
                                           lambda: self.fire_timer(timer, card, monitor_slot))
                         path = self.path(folder, f"{voltage_label}{termination:g}ohm_第{attempt:02d}次")
@@ -1567,6 +1597,9 @@ class FactoryTest:
         apply(card.trigger_enable, selected)
 
     def ttl_isolation(self, folder):
+        if self.commands_only:
+            print("TTL 隔离地仅使用万用表测量，无板卡指令，已跳过。")
+            return
         from matplotlib import pyplot as plt
 
         # 隔离电阻须在 DUT 断电时测量，这一科目单独连接万用表。
@@ -1607,30 +1640,36 @@ class FactoryTest:
 
         folder = self.module_folder("TTL", folder)
         with self.bench("scope") as (apxi, instruments):
-            card, scope = self.card(apxi, "ttl"), instruments["scope"]
+            card, scope = self.card(apxi, "ttl"), instruments.get("scope")
             cfg = self.cfg[f"ttl_{test}"]
             source = self.cfg["scope"]["inputs"][0]
             for channel in cfg["channels"]:
-                self.ready(f"TTL CH{channel} → 示波器 CH{source}，终端 {cfg['termination_ohm']:g} Ω。")
+                if not self.commands_only:
+                    self.ready(f"TTL CH{channel} → 示波器 CH{source}，终端 {cfg['termination_ohm']:g} Ω。")
                 for voltage in cfg["voltages_v"]:
                     for width_ns in cfg["widths_ns"]:
-                        if test == "pulse" and "scope_s_div_by_width" in cfg:
-                            scope_div = cfg["scope_s_div_by_width"][width_ns]
-                        elif "scope_s_div" in cfg:
-                            scope_div = cfg["scope_s_div"]
-                        else:
-                            scope_div = 2 * width_ns * 1e-9 * cfg["display_cycles"] / 10
-                        threshold_v = cfg.get("trigger_v", voltage / 2)
-                        self.configure_scope(scope, {source: f"TTL CH{channel}"}, scope_div, cfg["scope_v_div"], cfg["termination_ohm"])
-                        if test == "jitter":
-                            scope.measure.configure(1, "PERIOD", f"CH{source}")
-                            scope.measure.set_statistics_mode("ALL")
-                            scope.measure.clear_statistics()
-                        else:
-                            scope.measure.configure(1, "HIGH", f"CH{source}")
-                            scope.measure.configure(2, "LOW", f"CH{source}")
+                        if not self.commands_only:
+                            if test == "pulse" and "scope_s_div_by_width" in cfg:
+                                scope_div = cfg["scope_s_div_by_width"][width_ns]
+                            elif "scope_s_div" in cfg:
+                                scope_div = cfg["scope_s_div"]
+                            else:
+                                scope_div = 2 * width_ns * 1e-9 * cfg["display_cycles"] / 10
+                            threshold_v = cfg.get("trigger_v", voltage / 2)
+                            self.configure_scope(scope, {source: f"TTL CH{channel}"}, scope_div, cfg["scope_v_div"], cfg["termination_ohm"])
+                            if test == "jitter":
+                                scope.measure.configure(1, "PERIOD", f"CH{source}")
+                                scope.measure.set_statistics_mode("ALL")
+                                scope.measure.clear_statistics()
+                            else:
+                                scope.measure.configure(1, "HIGH", f"CH{source}")
+                                scope.measure.configure(2, "LOW", f"CH{source}")
                         with self.output(card, "TTL"):
                             self.program_ttl(card, [channel], voltage, width_ns, cfg["pulses"])
+                            if self.commands_only:
+                                apply(card.trigger)
+                                self.manual_point(card, f"CH{channel} · {voltage:g} V · {width_ns:g} ns · {cfg['pulses']} 周期")
+                                continue
                             def fire():
                                 apply(card.trigger)
 
@@ -1688,6 +1727,9 @@ class FactoryTest:
                 with self.output(ldc, "LDC"):
                     apply(adc.set_input_range, range_v)
                     self.ldc_dc(ldc, list(mapping.values()), input_v)
+                    if self.commands_only:
+                        self.manual_point(adc, f"量程 ±{range_v:g} V · LDC {input_v:+g} V")
+                        continue
                     measured = adc.get_voltage([ch - 1 for ch in channels])
                 if not measured or set(measured) != {ch - 1 for ch in channels} or not np.isfinite(list(measured.values())).all():
                     raise RuntimeError("ADC 通道回读不完整或无效")
@@ -1723,10 +1765,6 @@ class FactoryTest:
             sleep(0.1)
 
     def camera_capture(self, folder):
-        import numpy as np
-        from matplotlib import pyplot as plt
-        from zwdx_apxi.cards.camera_image import swap_16bit_pairs_bytes
-
         folder = self.module_folder("Camera", folder)
         cfg = self.cfg["camera"]
         with self.bench() as (apxi, _):
@@ -1780,6 +1818,9 @@ class FactoryTest:
                 write(0x00FD, 1)
                 write(0x00FE, 1)
                 write(0x00FE, 0)
+                if self.commands_only:
+                    print(f"{camera.name} 已发送软触发，跳过图像读取和保存。")
+                    return
                 frame = self.wait_value(lambda: read(0x0124), lambda value: value > baseline,
                                         cfg["timeout_s"], "软触发后等待新图像")
                 if frame != baseline + 1:
@@ -1792,6 +1833,10 @@ class FactoryTest:
                 if original_trigger_mode is not None:
                     write(0x00FE, 0)
                     write(0x00FD, original_trigger_mode)
+            import numpy as np
+            from matplotlib import pyplot as plt
+            from zwdx_apxi.cards.camera_image import swap_16bit_pairs_bytes
+
             image = np.frombuffer(swap_16bit_pairs_bytes(raw), dtype=">u2").astype(np.uint16)
             image = image.reshape(cfg["height"], cfg["width"])
             path = self.path(folder, f"{camera.name}_实际采集_{cfg['width']}x{cfg['height']}_报告图")
