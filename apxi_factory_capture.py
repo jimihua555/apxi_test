@@ -306,8 +306,8 @@ class FactoryTest:
         """用当前单元的参数创建本次测试，供同一 Notebook 中各科目独立运行。"""
         return type(self)(merge_settings(self.cfg, overrides))
 
-    def fpl_settings(self, rbw_hz, vbw_hz, reference_dbm, attenuation_db, *, profiles=None):
-        """只更新当前测试的 FPL 量程。带宽留空时分别保留每个量程的原值。"""
+    def fpl_settings(self, rbw_hz, vbw_hz, reference_dbm, attenuation_db, *, sweep_s=None, profiles=None):
+        """只更新本格的 FPL 量程。带宽 None 沿用原值，扫时 None 由仪器自动选择。"""
         from math import isfinite
 
         changes = dict(reference_dbm=reference_dbm, attenuation_db=attenuation_db)
@@ -320,11 +320,15 @@ class FactoryTest:
         if changes.get("rbw_hz", 1) <= 0 or changes.get("vbw_hz", 1) <= 0 or attenuation_db < 0:
             raise ValueError("RBW 和 VBW 须大于 0 Hz，频谱仪输入衰减不能为负数")
 
+        if sweep_s is not None and (type(sweep_s) not in (int, float) or not isfinite(sweep_s) or sweep_s <= 0):
+            raise ValueError("fpl_sweep_s 请填 None（自动）或大于 0 的秒数")
+        # None 也必须下发，避免沿用上一格或量程表中的固定扫时。
+        changes["sweep_s"] = sweep_s
         updated = {}
         for name, profile in self.cfg["spectrum"]["profiles"].items():
             local = (profiles or {}).get(name, {})
             updated[name] = {**profile, **local, **changes}
-        return dict(profiles=updated, reference_dbm=reference_dbm, attenuation_db=attenuation_db)
+        return dict(profiles=updated, reference_dbm=reference_dbm, attenuation_db=attenuation_db, sweep_s=sweep_s)
 
     @contextmanager
     def bench(self, *instruments):
@@ -770,7 +774,7 @@ class FactoryTest:
             profile = cfg[settings_key]
             half_hz = profile["span_hz"] / 2
             self.configure_spectrum(analyzer, freq_hz - half_hz, freq_hz + half_hz, profile["rbw_hz"],
-                                    vbw_hz=profile["vbw_hz"], sweep_s=profile["sweep_s"],
+                                    vbw_hz=profile["vbw_hz"], sweep_s=cfg.get("sweep_s", profile.get("sweep_s")),
                                     reference_dbm=profile.get("reference_dbm"), attenuation_db=profile.get("attenuation_db"), verify=True)
         x, y = self.spectrum_trace(analyzer)
         search_hz = max(cfg["narrow_search_hz"], np.median(np.diff(x)) * 1.01)
@@ -1165,7 +1169,7 @@ class FactoryTest:
                         self.configure_report_spectrum(analyzer, profile_name)
                     else:
                         self.configure_spectrum(analyzer, cfg["scan_start_hz"], cfg["scan_stop_hz"], cfg["rbw_hz"],
-                                                vbw_hz=cfg["vbw_hz"], verify=True)
+                                                vbw_hz=cfg["vbw_hz"], sweep_s=self.cfg["spectrum"].get("sweep_s"), verify=True)
                     x, y = self.spectrum_trace(analyzer)
                     outside = (x < (frequencies[0] * 1e6 - cfg["guard_hz"])) | (x > (frequencies[-1] * 1e6 + cfg["guard_hz"]))
                     markers = [x[np.argmax(y)]]
@@ -2012,7 +2016,8 @@ class FactoryTest:
                 self.configure_report_spectrum(analyzer, cfg["spectrum_profile"])
             else:
                 half_span = cfg["spectrum_span_hz"] / 2
-                self.configure_spectrum(analyzer, nominal_hz - half_span, nominal_hz + half_span, cfg["spectrum_rbw_hz"])
+                self.configure_spectrum(analyzer, nominal_hz - half_span, nominal_hz + half_span, cfg["spectrum_rbw_hz"],
+                                        sweep_s=self.cfg["spectrum"].get("sweep_s"))
             x, y = self.spectrum_trace(analyzer)
             search_hz = float(np.median(np.diff(x))) * 1.01
             candidates = np.flatnonzero(abs(x - nominal_hz) <= search_hz)
