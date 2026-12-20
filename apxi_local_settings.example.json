@@ -1,0 +1,13 @@
+{
+  "sdk_folder": "APXI-SDK",
+  "instrument_driver_folder": ".",
+  "dmm_driver_folder": ".",
+  "screenshot_root": "APXI截图",
+  "apxi_ip": "192.0.2.10",
+  "visa_addresses": {
+    "fpl": "TCPIP0::192.0.2.29::5025::SOCKET",
+    "phase": "TCPIP0::192.0.2.220::inst0::INSTR",
+    "scope": "TCPIP::192.0.2.66::INSTR",
+    "dmm": "GPIB0::15::INSTR"
+  }
+}

@@ -1,25 +1,14 @@
 # APXI-10000C 出厂测试
 
-[测试 Notebook](zxyz_tese_F.ipynb) 用于 APXI-10000C 出厂报告。[仪器控制模块](apxi_factory_capture.py) 与 Notebook 放在同一目录。运行内核需要 APXI SDK、PyVISA、NumPy、Matplotlib 和 Pillow。
+[测试 Notebook](zxyz_tese_F.ipynb) 用于 APXI-10000C 出厂报告。[仪器控制模块](apxi_factory_capture.py) 与 Notebook 放在同一目录。项目随附 `APXI-SDK/zwdx_apxi`、`fpl1026_wrapper.py`、`fspn_wrapper.py`、`mdo34_wrapper.py` 和 `Keysight3458A.py`。请整目录复制并在该目录启动 Notebook。在新环境中用 `python -m pip install -r requirements.txt` 安装运行依赖。实机测量还需要系统 VISA 和对应接口驱动。
 
 ## 本机配置
 
-在 Notebook 同目录创建 `apxi_local_settings.json`，将示例路径和地址替换为实际环境。`visa_addresses` 可填写需要覆盖的仪器，名称为 `fpl`、`phase`、`scope` 和 `dmm`。本机配置和各批次截图目录由 Git 忽略。
+首次使用时复制 [配置示例](apxi_local_settings.example.json) 为 `apxi_local_settings.json`，填入本机的机箱 IP、仪器地址和截图根目录。示例地址仅供演示。已有配置请保留。本机配置和默认截图目录由 Git 忽略。
 
-```json
-{
-  "sdk_folder": "C:/lab/APXI-SDK",
-  "instrument_driver_folder": "C:/lab/AWG1000-TEST/src/instruments",
-  "dmm_driver_folder": "C:/lab/AWG1000-TEST/notebooks/grpc_demo",
-  "apxi_ip": "192.0.2.10",
-  "visa_addresses": {
-    "fpl": "TCPIP0::192.0.2.29::5025::SOCKET"
-  },
-  "screenshot_root": "C:/lab/APXI-10000C_截图"
-}
-```
+`sdk_folder` 默认为 `APXI-SDK`，`instrument_driver_folder` 与 `dmm_driver_folder` 默认为 `.`。相对路径从 `apxi_factory_capture.py` 所在目录解析，也支持绝对路径。截图保存到 `screenshot_root/批次/日期` 下，3458A 低频噪声 CSV 保存到 `screenshot_root/批次` 下。切换驱动目录后重启内核，避免继续使用已导入的旧模块。
 
-如果 APXI SDK 包含 `zwdx_apxi` 且仪器驱动另外存放，将 `instrument_driver_folder` 指向 `fpl1026_wrapper.py` 所在目录。FPL1026 可使用 SCPI Socket。`visa_addresses.fpl` 填写 `TCPIP0::<频谱仪 IP>::5025::SOCKET`，改完后重新运行「导入」「接线与保存」「固定参数」「应用参数并查询板卡」。
+FPL1026 可使用 SCPI Socket。`visa_addresses.fpl` 填写 `TCPIP0::<频谱仪 IP>::5025::SOCKET`，改完后重新运行「导入」「接线与保存」「固定参数」「应用参数并查询板卡」。
 
 ## 运行与换线
 
@@ -133,6 +122,11 @@ C014 的 AWG A 板 64、32 音示例图显示 10 Hz，代码按多音段落的 5
 - DDS-Lite 使用 SDK 示例第 142 格的实际样点地址。额外在下载区尾部补零，最多补与有效波形等长的样点，总数不超过 524288。补零不计入序列播放长度。首段为 DDS 时，在每个 AWG 后续首个非零 DDS 的预计时间窗中部拟合指定频率。拟合峰值超过 50 mV 且超过残差标准差的两倍时提示检测到载波，仅用于观察，不能替代时长或频率验收。
 
 ## 变更记录
+
+### 2026-12-20 · 项目自带 SDK 和仪器驱动
+
+- 复制 APXI SDK 及 FPL1026、FSPN、MDO34 驱动，保留现有 3458A 驱动。更新 Shell3、控制模块和本机路径，增加配置示例及运行依赖清单。3458A 低频噪声 CSV 按 Shell2 的当前批次保存。
+- 已逐文件核对 26 个副本。在 base 内核对应的 Python 中验证本机和无配置异地副本的导入、初始化及模拟 100 点 CSV 写入和回读。未连接机箱或仪器。
 
 ### FPL1026 各测试单元默认自动扫时
 

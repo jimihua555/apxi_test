@@ -11,6 +11,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 
+PROJECT_DIR = Path(__file__).resolve().parent
 RF_CHANNELS = tuple(range(4))
 DC_CHANNELS = tuple(range(32))
 AWG_FREQUENCY_CHANNELS = tuple(range(128))
@@ -20,7 +21,7 @@ AWG_CLOSED_OUTPUT_WARNING = r"^freqch ([0-9]+): all mapped physical outputs clos
 
 def load_local_settings():
     """读取模块旁的本机配置，首次使用时允许使用默认值。"""
-    path = Path(__file__).with_name("apxi_local_settings.json")
+    path = PROJECT_DIR / "apxi_local_settings.json"
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
@@ -290,17 +291,17 @@ class FactoryTest:
         if type(mode) is not int or mode not in (0, 1):
             raise ValueError("test_mode 请填 0（仅下发板卡指令）或 1（完整测试）")
         self.commands_only = mode == 0
-        project = Path(settings["sdk_folder"]).resolve()
+        project = (PROJECT_DIR / settings["sdk_folder"]).resolve()
         if not (project / "zwdx_apxi" / "device.py").is_file():
             raise ValueError(f"找不到 APXI SDK：{project}")
-        driver_folders = [project, project / "src" / "instruments", Path(settings["dmm_driver_folder"])]
-        if settings.get("instrument_driver_folder"):
-            driver_folders.append(Path(settings["instrument_driver_folder"]))
+        # 相对路径以本模块所在目录为准，仍可通过本机配置指定外部驱动。
+        driver_folders = [project, project / "src" / "instruments",
+                          settings["dmm_driver_folder"], settings.get("instrument_driver_folder") or "."]
         for folder in driver_folders:
-            path = str(folder.resolve())
-            if path not in sys.path:
-                sys.path.insert(0, path)
-        self.root = Path(settings["screenshot_folder"]).expanduser().resolve()
+            directory = (PROJECT_DIR / folder).resolve()
+            if directory.is_dir() and str(directory) not in sys.path:
+                sys.path.insert(0, str(directory))
+        self.root = (PROJECT_DIR / Path(settings["screenshot_folder"]).expanduser()).resolve()
 
     def with_settings(self, **overrides):
         """用当前单元的参数创建本次测试，供同一 Notebook 中各科目独立运行。"""

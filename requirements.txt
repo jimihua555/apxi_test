@@ -1,0 +1,4 @@
+-r APXI-SDK/zwdx_apxi/requirements.txt
+PyVISA>=1.14
+Pillow
+ipykernel
