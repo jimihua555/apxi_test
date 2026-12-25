@@ -2,7 +2,7 @@
 """Client and server classes corresponding to protobuf-defined services."""
 import grpc
 
-from zwdx_apxi.proto import standard_api_pb2 as standard__api__pb2
+from . import standard_api_pb2 as standard__api__pb2
 
 
 class StandardApiStub(object):
@@ -197,6 +197,16 @@ class StandardApiStub(object):
                 request_serializer=standard__api__pb2.ChannelsRequest.SerializeToString,
                 response_deserializer=standard__api__pb2.BatchReply.FromString,
                 )
+        self.TtlOpen = channel.unary_unary(
+                '/apxi.v1.StandardApi/TtlOpen',
+                request_serializer=standard__api__pb2.ChannelsRequest.SerializeToString,
+                response_deserializer=standard__api__pb2.BatchReply.FromString,
+                )
+        self.TtlClose = channel.unary_unary(
+                '/apxi.v1.StandardApi/TtlClose',
+                request_serializer=standard__api__pb2.ChannelsRequest.SerializeToString,
+                response_deserializer=standard__api__pb2.BatchReply.FromString,
+                )
         self.TtlClear = channel.unary_unary(
                 '/apxi.v1.StandardApi/TtlClear',
                 request_serializer=standard__api__pb2.ChannelsRequest.SerializeToString,
@@ -217,8 +227,8 @@ class StandardApiStub(object):
                 request_serializer=standard__api__pb2.AwgNcoFreqRequest.SerializeToString,
                 response_deserializer=standard__api__pb2.BatchReply.FromString,
                 )
-        self.AwgSetTriggerDelay = channel.unary_unary(
-                '/apxi.v1.StandardApi/AwgSetTriggerDelay',
+        self.AwgFreqChTriggerDelay = channel.unary_unary(
+                '/apxi.v1.StandardApi/AwgFreqChTriggerDelay',
                 request_serializer=standard__api__pb2.AwgTriggerDelayRequest.SerializeToString,
                 response_deserializer=standard__api__pb2.BatchReply.FromString,
                 )
@@ -662,6 +672,18 @@ class StandardApiServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def TtlOpen(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def TtlClose(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def TtlClear(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -686,7 +708,7 @@ class StandardApiServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def AwgSetTriggerDelay(self, request, context):
+    def AwgFreqChTriggerDelay(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -1129,6 +1151,16 @@ def add_StandardApiServicer_to_server(servicer, server):
                     request_deserializer=standard__api__pb2.ChannelsRequest.FromString,
                     response_serializer=standard__api__pb2.BatchReply.SerializeToString,
             ),
+            'TtlOpen': grpc.unary_unary_rpc_method_handler(
+                    servicer.TtlOpen,
+                    request_deserializer=standard__api__pb2.ChannelsRequest.FromString,
+                    response_serializer=standard__api__pb2.BatchReply.SerializeToString,
+            ),
+            'TtlClose': grpc.unary_unary_rpc_method_handler(
+                    servicer.TtlClose,
+                    request_deserializer=standard__api__pb2.ChannelsRequest.FromString,
+                    response_serializer=standard__api__pb2.BatchReply.SerializeToString,
+            ),
             'TtlClear': grpc.unary_unary_rpc_method_handler(
                     servicer.TtlClear,
                     request_deserializer=standard__api__pb2.ChannelsRequest.FromString,
@@ -1149,8 +1181,8 @@ def add_StandardApiServicer_to_server(servicer, server):
                     request_deserializer=standard__api__pb2.AwgNcoFreqRequest.FromString,
                     response_serializer=standard__api__pb2.BatchReply.SerializeToString,
             ),
-            'AwgSetTriggerDelay': grpc.unary_unary_rpc_method_handler(
-                    servicer.AwgSetTriggerDelay,
+            'AwgFreqChTriggerDelay': grpc.unary_unary_rpc_method_handler(
+                    servicer.AwgFreqChTriggerDelay,
                     request_deserializer=standard__api__pb2.AwgTriggerDelayRequest.FromString,
                     response_serializer=standard__api__pb2.BatchReply.SerializeToString,
             ),
@@ -1983,6 +2015,40 @@ class StandardApi(object):
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
     @staticmethod
+    def TtlOpen(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(request, target, '/apxi.v1.StandardApi/TtlOpen',
+            standard__api__pb2.ChannelsRequest.SerializeToString,
+            standard__api__pb2.BatchReply.FromString,
+            options, channel_credentials,
+            insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
+
+    @staticmethod
+    def TtlClose(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(request, target, '/apxi.v1.StandardApi/TtlClose',
+            standard__api__pb2.ChannelsRequest.SerializeToString,
+            standard__api__pb2.BatchReply.FromString,
+            options, channel_credentials,
+            insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
+
+    @staticmethod
     def TtlClear(request,
             target,
             options=(),
@@ -2051,7 +2117,7 @@ class StandardApi(object):
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 
     @staticmethod
-    def AwgSetTriggerDelay(request,
+    def AwgFreqChTriggerDelay(request,
             target,
             options=(),
             channel_credentials=None,
@@ -2061,7 +2127,7 @@ class StandardApi(object):
             wait_for_ready=None,
             timeout=None,
             metadata=None):
-        return grpc.experimental.unary_unary(request, target, '/apxi.v1.StandardApi/AwgSetTriggerDelay',
+        return grpc.experimental.unary_unary(request, target, '/apxi.v1.StandardApi/AwgFreqChTriggerDelay',
             standard__api__pb2.AwgTriggerDelayRequest.SerializeToString,
             standard__api__pb2.BatchReply.FromString,
             options, channel_credentials,

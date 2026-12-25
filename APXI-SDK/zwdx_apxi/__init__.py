@@ -4,6 +4,6 @@ from .client import APXIError
 from .device import APXI, ZWDX_APXI10000C
 
 # Python SDK 版本标记，不自动校验设备版本。
-__version__ = "2.1.6"
+__version__ = "2.1.6.5"
 
 __all__ = ["APXI", "ZWDX_APXI10000C", "APXIError", "__version__"]

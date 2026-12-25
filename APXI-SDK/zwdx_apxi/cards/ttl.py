@@ -25,8 +25,20 @@ class TTLCard(BaseCard):
             card_id=self.card_id, channels=list(channel)))
 
     @parameter_warnings
+    def open(self, channel):
+        """恢复通道 0～31 的缓存序列，无缓存时保持空序列。"""
+        return self._client.call("TtlOpen", pb.ChannelsRequest(
+            card_id=self.card_id, channels=list(channel)))
+
+    @parameter_warnings
+    def close(self, channel):
+        """清空所选通道的硬件序列，保留缓存和触发使能。"""
+        return self._client.call("TtlClose", pb.ChannelsRequest(
+            card_id=self.card_id, channels=list(channel)))
+
+    @parameter_warnings
     def clear(self, channel):
-        """清空所选通道的序列参数和播放表，不受触发使能限制
+        """清空所选通道的硬件序列和缓存，不受触发使能限制
         channel：非空、无重复的通道列表或可迭代对象，范围 0~31
         return：BatchReply，包含执行结果和提示信息
         """

@@ -25,7 +25,7 @@ class AWGCard(BaseCard):
         ch：非空、无重复的频率通道列表，范围 0~127；delay：非负时间，us。
         按 8 ns 取整并拆为低/高32位；映射的物理输出全部关闭则跳过；返回 BatchReply。
         """
-        return self._client.call("AwgSetTriggerDelay", pb.AwgTriggerDelayRequest(
+        return self._client.call("AwgFreqChTriggerDelay", pb.AwgTriggerDelayRequest(
             card_id=self.card_id, channels=list(ch), delay=delay))
 
     def get_initialization(self):
@@ -121,7 +121,7 @@ class AWGCard(BaseCard):
         start_amp/end_amp：0~1；phase：0~360 度
         freq_ramp_time/amp_ramp_time：非负渐变时间，us
         freq_ramp_cnt/amp_ramp_cnt：0~2**32-1，0 表示不计算对应渐变
-        delay/duration_time：非负时间，us；duration_time=0 连续播放
+        duration_time：非负时间，us；duration_time=0 连续播放
         seq_cnt：默认 10，范围 0~2**32-1；type/offset：仅为 0
         起止频率必须填写；其余参数默认 0，时间计数不得超出硬件位宽
         对应物理输出至少一路开启，否则跳过

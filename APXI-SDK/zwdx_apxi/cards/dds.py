@@ -88,7 +88,7 @@ class DDSCard(BaseCard):
         start_amp/end_amp：0~1 幅度比例；phase：0~360 度
         freq_ramp_time/amp_ramp_time：非负渐变时间，us
         freq_ramp_cnt/amp_ramp_cnt：0~2**32-1，0 表示不计算对应渐变
-        duration_time/delay：非负时间，us；duration_time=0 连续播放
+        duration_time：非负时间，us；duration_time=0 连续播放
         seq_cnt：0~2**32-1，默认 10；offset：0~2**32-1，默认 0
         type：仅为 0；其余参数默认 0，时间计数不得超出硬件位宽
         return：BatchReply，包含执行结果和提示信息
